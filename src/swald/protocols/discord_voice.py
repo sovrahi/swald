@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+import os
 import struct
 import threading
 from collections import deque
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import davey
@@ -31,9 +33,40 @@ DEFAULT_IDLE_PAUSE_TICKS = 10  # 200 ms of empty queue -> pause speaking
 
 
 def ensure_opus_loaded() -> None:
-    """Load libopus via py-cord if not already loaded."""
-    if not discord.opus.is_loaded():
-        discord.opus._load_default()
+    """Load libopus via py-cord, falling back to LD_LIBRARY_PATH/direct sonames """
+    if discord.opus.is_loaded():
+        return
+    if discord.opus._load_default():
+        return
+
+    candidates: list[str] = []
+    for env_var in ("OPUS_LIBRARY", "LIBOPUS_PATH"):
+        val = os.environ.get(env_var, "").strip()
+        if val:
+            candidates.append(val)
+
+    lib_names = ("libopus.so.0", "libopus.so", "libopus.0.dylib", "opus")
+    ld_paths = os.environ.get("LD_LIBRARY_PATH", "")
+    for directory in ld_paths.split(os.pathsep):
+        directory = directory.strip()
+        if not directory:
+            continue
+        for name in lib_names:
+            candidate = Path(directory) / name
+            if candidate.exists():
+                candidates.append(str(candidate))
+    candidates.extend(lib_names)
+
+    for candidate in candidates:
+        try:
+            discord.opus.load_opus(candidate)
+            if discord.opus.is_loaded():
+                logger.info("Loaded libopus from %s", candidate)
+                return
+        except OSError:
+            continue
+
+    raise discord.opus.OpusNotLoaded()
 
 
 def make_transport_box(mode: str, secret_key: bytes) -> Any:
