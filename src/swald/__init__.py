@@ -115,7 +115,10 @@ async def main(config_path: str = "swald.yml") -> None:
         from_bridge_queue = multiprocessing.Queue()
 
         bridge.register_protocol_queue(
-            conn.name, to_bridge_queue, from_bridge_queue
+            conn.name,
+            to_bridge_queue,
+            from_bridge_queue,
+            protocol_type=conn.type,
         )
 
         protocol_kwargs = {
@@ -152,12 +155,9 @@ async def main(config_path: str = "swald.yml") -> None:
 
     loop = asyncio.get_event_loop()
 
-    def _bridge_forwarder():
-        while not shutdown.is_set():
-            for conn in config.connections:
-                q = bridge.protocol_queues.get(conn.name)
-                if not q:
-                    continue
+    def _start_forwarder(q: multiprocessing.Queue) -> None:
+        def _forward():
+            while not shutdown.is_set():
                 try:
                     event = q.get(timeout=0.1)
                     loop.call_soon_threadsafe(
@@ -168,8 +168,12 @@ async def main(config_path: str = "swald.yml") -> None:
                 except (OSError, EOFError):
                     break
 
-    forwarder = threading.Thread(target=_bridge_forwarder, daemon=True)
-    forwarder.start()
+        threading.Thread(target=_forward, daemon=True).start()
+
+    for conn in config.connections:
+        q = bridge.protocol_queues.get(conn.name)
+        if q:
+            _start_forwarder(q)
 
     try:
         while not shutdown.is_set():
@@ -182,6 +186,7 @@ async def main(config_path: str = "swald.yml") -> None:
         logger.info("Shutting down...")
         shutdown.set()
     finally:
+        await bridge.close()
         for p in processes:
             p.join(timeout=5)
             if p.is_alive():

@@ -11,6 +11,7 @@ from discord.utils import MISSING
 from swald.ipc import (
     AttachmentPayload,
     ChannelInfo,
+    ChannelKind,
     MessageDeleted,
     MessageEdited,
     MessagePayload,
@@ -32,6 +33,7 @@ intents.message_content = True
 
 class SpacebarProtocol(CommandHandler):
     PLATFORM_MAX_ATTACHMENT = 9 * 1024 * 1024 # TODO: this change between instances
+    supports_voice = False
 
     def __init__(self, token: str, connection_id: str, to_bridge: Queue,
                  command_prefix: str = "!bridge ", max_attachment_bridge: int = 100 * 1024 * 1024,
@@ -82,11 +84,38 @@ class SpacebarProtocol(CommandHandler):
                     category=channel.category.name if channel.category else None,
                     guild=guild.name,
                 ))
+            # Spacebar voice is unsupported
             # No Spacebar Support yet
         return channels
 
-    async def _room_link_error(self, message) -> str | None:
+    def _channel_kind(self, room_id: str) -> ChannelKind:
+        try:
+            channel = self.bot.get_channel(int(room_id))
+        except ValueError:
+            return "text"
+        if isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+            return "voice"
+        return "text"
+
+    def _channel_exists(self, room_id: str) -> bool:
+        try:
+            return self.bot.get_channel(int(room_id)) is not None
+        except ValueError:
+            return False
+
+    async def _room_link_error(
+        self, message, target_room_id: str | None = None
+    ) -> str | None:
         channel = message.channel
+        if target_room_id is not None and str(message.channel.id) != target_room_id:
+            try:
+                resolved = self.bot.get_channel(int(target_room_id))
+            except ValueError:
+                resolved = None
+            if resolved is not None:
+                channel = resolved
+        if isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+            return "Voice channels cannot be bridged on Spacebar."
         if isinstance(channel, discord.Thread):
             return (
                 "Threads cannot be bridged: Swald don't support Spacebar yet"
@@ -343,6 +372,8 @@ class SpacebarProtocol(CommandHandler):
         if extra_content_parts:
             tail = "\n".join(extra_content_parts)
             content = f"{content}\n{tail}" if content else tail
+        if not content or not content.strip():
+            content = "."
 
         message_reference = None
         if reply_to:

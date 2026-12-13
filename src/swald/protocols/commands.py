@@ -1,6 +1,8 @@
 import logging
 import re
+import time
 
+from swald.ipc import ChannelKind
 from swald.protocol_process import send_command
 
 logger = logging.getLogger(__name__)
@@ -20,32 +22,49 @@ class CommandHandler:
             f"`{p}autolink` - Auto-link channels by name across platforms\n"
             f"`{p}confirm [1-5 9]` - Confirm all or a selection of a pending action\n"
             f"`{p}cancel` - Cancel pending action\n"
+            f"`{p}vjoin [channel]` - Join the linked voice channel\n"
+            f"`{p}vleave [channel]` - Leave the linked voice channel\n"
             f"`{p}help` - Show this help"
         )
 
-    async def _cmd_list(self, room_id: str) -> str:
+    async def _cmd_list(
+        self, room_id: str, room_kind: ChannelKind = "text"
+    ) -> str:
         return await send_command(
-            self.to_bridge, "list", self.connection_id, room_id
+            self.to_bridge, "list", self.connection_id, room_id,
+            room_kind=room_kind,
         )
 
-    async def _cmd_create(self, room_id: str) -> str:
+    async def _cmd_create(
+        self, room_id: str, room_kind: ChannelKind = "text"
+    ) -> str:
         return await send_command(
-            self.to_bridge, "create", self.connection_id, room_id
+            self.to_bridge, "create", self.connection_id, room_id,
+            room_kind=room_kind,
         )
 
-    async def _cmd_add(self, room_id: str) -> str:
+    async def _cmd_add(
+        self, room_id: str, room_kind: ChannelKind = "text"
+    ) -> str:
         return await send_command(
-            self.to_bridge, "add", self.connection_id, room_id
+            self.to_bridge, "add", self.connection_id, room_id,
+            room_kind=room_kind,
         )
 
-    async def _cmd_join(self, code: str, room_id: str) -> str:
+    async def _cmd_join(
+        self, code: str, room_id: str, room_kind: ChannelKind = "text"
+    ) -> str:
         return await send_command(
-            self.to_bridge, "join", self.connection_id, room_id, [code]
+            self.to_bridge, "join", self.connection_id, room_id, [code],
+            room_kind=room_kind,
         )
 
-    async def _cmd_leave(self, room_id: str) -> str:
+    async def _cmd_leave(
+        self, room_id: str, room_kind: ChannelKind = "text"
+    ) -> str:
         return await send_command(
-            self.to_bridge, "leave", self.connection_id, room_id
+            self.to_bridge, "leave", self.connection_id, room_id,
+            room_kind=room_kind,
         )
 
     async def _cmd_autolink(self, room_id: str) -> str:
@@ -63,13 +82,83 @@ class CommandHandler:
             self.to_bridge, "cancel", self.connection_id, room_id
         )
 
+    async def _cmd_vjoin(self, room_id: str) -> str:
+        return await send_command(
+            self.to_bridge, "vjoin", self.connection_id, room_id,
+            room_kind="voice",
+        )
+
+    async def _cmd_vleave(self, room_id: str) -> str:
+        return await send_command(
+            self.to_bridge, "vleave", self.connection_id, room_id,
+            room_kind="voice",
+        )
+
+    def _channel_kind(self, room_id: str) -> ChannelKind:
+        return "text"
+
+    def _channel_exists(self, room_id: str) -> bool:
+        return True
+
+    def _author_voice_channel_id(self, message) -> str | None:
+        return None
+
+    @staticmethod
+    def _parse_channel_arg(raw: str) -> str:
+        match = re.fullmatch(r"<#([^>]+)>", raw.strip())
+        return match.group(1) if match else raw.strip()
+
+    def _resolve_target_room(
+        self, message, channel_arg: str | None = None
+    ) -> tuple[str, ChannelKind] | None:
+        if channel_arg is not None:
+            target_id = self._parse_channel_arg(channel_arg)
+            if not self._channel_exists(target_id):
+                return None
+            return target_id, self._channel_kind(target_id)
+        room_id = str(message.channel.id)
+        return room_id, self._channel_kind(room_id)
+
+    def _resolve_voice_target(
+        self, message, channel_arg: str | None = None
+    ) -> str | None:
+        if channel_arg is not None:
+            target_id = self._parse_channel_arg(channel_arg)
+            if (
+                not self._channel_exists(target_id)
+                or self._channel_kind(target_id) != "voice"
+            ):
+                return None
+            return target_id
+        room_id = str(message.channel.id)
+        if self._channel_kind(room_id) == "voice":
+            return room_id
+        return self._author_voice_channel_id(message)
+
     def is_command(self, content: str) -> bool:
         stripped = content.strip()
         if stripped == self.command_prefix.rstrip():
             return True
         return content.startswith(self.command_prefix)
 
-    async def _room_link_error(self, message) -> str | None:
+    def _should_warn_perm(
+        self, room_id: str, perm: str, cooldown: float = 600.0
+    ) -> bool:
+        warns = getattr(self, "_perm_warns", None)
+        if warns is None:
+            warns = {}
+            self._perm_warns = warns
+        now = time.monotonic()
+        key = (str(room_id), perm)
+        last = warns.get(key)
+        if last is not None and now - last < cooldown:
+            return False
+        warns[key] = now
+        return True
+
+    async def _room_link_error(
+        self, message, target_room_id: str | None = None
+    ) -> str | None:
         """Return an error message if this room cannot be bridged (None = OK). """
         return None
 
@@ -98,12 +187,6 @@ class CommandHandler:
         cmd = args[0].lower()
         room_id = str(message.channel.id)
 
-        if cmd in ("create", "join", "autolink"):
-            error = await self._room_link_error(message)
-            if error:
-                await self._send_response(message, error)
-                return True
-
         if cmd == "ping":
             result = await send_command(
                 self.to_bridge, "ping", self.connection_id, room_id
@@ -117,7 +200,12 @@ class CommandHandler:
             return True
 
         if cmd == "list":
-            result = await self._cmd_list(room_id)
+            target = self._resolve_target_room(message, args[1] if len(args) > 1 else None)
+            if not target:
+                await self._send_response(message, "Channel not found on this connection.")
+                return True
+            target_id, target_kind = target
+            result = await self._cmd_list(target_id, target_kind)
             if result:
                 await self._send_response(message, result)
             return True
@@ -127,13 +215,27 @@ class CommandHandler:
             return True
 
         if cmd == "create":
-            result = await self._cmd_create(room_id)
+            target = self._resolve_target_room(message, args[1] if len(args) > 1 else None)
+            if not target:
+                await self._send_response(message, "Channel not found on this connection.")
+                return True
+            target_id, target_kind = target
+            error = await self._room_link_error(message, target_id)
+            if error:
+                await self._send_response(message, error)
+                return True
+            result = await self._cmd_create(target_id, target_kind)
             if result:
                 await self._send_response(message, result)
             return True
 
         if cmd == "add":
-            result = await self._cmd_add(room_id)
+            target = self._resolve_target_room(message, args[1] if len(args) > 1 else None)
+            if not target:
+                await self._send_response(message, "Channel not found on this connection.")
+                return True
+            target_id, target_kind = target
+            result = await self._cmd_add(target_id, target_kind)
             if result and re.fullmatch(r"[A-Z0-9]{8}", result):
                 sent = await self._send_dm(
                     message.author,
@@ -155,21 +257,39 @@ class CommandHandler:
             if len(args) < 2:
                 await self._send_response(
                     message,
-                    f"Usage: `{self.command_prefix}join <code>`"
+                    f"Usage: `{self.command_prefix}join <code> [channel]`"
                 )
                 return True
-            result = await self._cmd_join(args[1], room_id)
+            target = self._resolve_target_room(message, args[2] if len(args) > 2 else None)
+            if not target:
+                await self._send_response(message, "Channel not found on this connection.")
+                return True
+            target_id, target_kind = target
+            error = await self._room_link_error(message, target_id)
+            if error:
+                await self._send_response(message, error)
+                return True
+            result = await self._cmd_join(args[1], target_id, target_kind)
             if result:
                 await self._send_response(message, result)
             return True
 
         if cmd == "leave":
-            result = await self._cmd_leave(room_id)
+            target = self._resolve_target_room(message, args[1] if len(args) > 1 else None)
+            if not target:
+                await self._send_response(message, "Channel not found on this connection.")
+                return True
+            target_id, target_kind = target
+            result = await self._cmd_leave(target_id, target_kind)
             if result:
                 await self._send_response(message, result)
             return True
 
         if cmd == "autolink":
+            error = await self._room_link_error(message, room_id)
+            if error:
+                await self._send_response(message, error)
+                return True
             await self._respond_with_placeholder(
                 message,
                 f"{self.command_prefix}autolink: preparing the channel list…",
@@ -187,6 +307,31 @@ class CommandHandler:
 
         if cmd == "cancel":
             result = await self._cmd_cancel(room_id)
+            if result:
+                await self._send_response(message, result)
+            return True
+
+        if cmd in ("vjoin", "vleave"):
+            if not getattr(self, "supports_voice", False):
+                await self._send_response(
+                    message, "Voice bridging is not supported on this platform."
+                )
+                return True
+            voice_id = self._resolve_voice_target(
+                message, args[1] if len(args) > 1 else None
+            )
+            if not voice_id:
+                await self._send_response(
+                    message,
+                    f"Usage: `{self.command_prefix}{cmd} [voice_channel]` "
+                    "(or run inside a voice channel).",
+                )
+                return True
+            result = (
+                await self._cmd_vjoin(voice_id)
+                if cmd == "vjoin"
+                else await self._cmd_vleave(voice_id)
+            )
             if result:
                 await self._send_response(message, result)
             return True

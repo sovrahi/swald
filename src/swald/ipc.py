@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Literal
+
+ChannelKind = Literal["text", "voice"]
 
 
 @dataclass
@@ -92,6 +95,7 @@ class CommandRequest:
     connection_id: str
     room_id: str
     args: list[str] = field(default_factory=list)
+    room_kind: ChannelKind = "text"
 
 
 # Bridge -> Protocol
@@ -163,6 +167,7 @@ class ChannelInfo:
     name: str
     category: str | None = None
     guild: str | None = None
+    kind: ChannelKind = "text"
 
 
 # Bridge -> Protocol (request channel list)
@@ -177,3 +182,34 @@ class ChannelsList:
     request_id: int
     connection_id: str
     channels: list[ChannelInfo]
+
+
+# Bridge -> Protocol (voice)
+@dataclass
+class VoiceJoin:
+    room_id: str
+
+
+@dataclass
+class VoiceLeave:
+    room_id: str | None = None
+
+
+# Bidirectional (Protocol <-> Bridge)
+# Intermediate PCM format: 48 kHz, 16-bit signed LE, mono, 20 ms frames (1920 bytes)
+@dataclass
+class VoiceAudioFrame:
+    room_id: str
+    pcm: bytes
+    connection_id: str = ""
+    speaker_id: str = ""
+
+
+# Protocol -> Bridge (voice)
+@dataclass
+class VoiceStateUpdate:
+    connection_id: str
+    room_id: str
+    human_count: int | None = None
+    user_id: str | None = None
+    joined: bool | None = None

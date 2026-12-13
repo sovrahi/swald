@@ -11,6 +11,7 @@ import discord
 from swald.ipc import (
     AttachmentPayload,
     ChannelInfo,
+    ChannelKind,
     MessageDeleted,
     MessageEdited,
     MessagePayload,
@@ -23,6 +24,11 @@ from swald.ipc import (
     WebhookMessageReceived,
 )
 from swald.protocols.commands import CommandHandler
+from swald.protocols.discord_voice import (
+    DiscordVoiceConnection,
+    ensure_opus_loaded,
+)
+from swald.protocols.voice import VoiceAdapter
 from swald.recent import RecentIds
 
 logger = logging.getLogger(__name__)
@@ -31,8 +37,9 @@ intents = discord.Intents.default()
 intents.message_content = True
 
 
-class DiscordProtocol(CommandHandler):
+class DiscordProtocol(CommandHandler, VoiceAdapter):
     PLATFORM_MAX_ATTACHMENT = 500 * 1024 * 1024
+    supports_voice = True
 
     def __init__(self, token: str, connection_id: str, to_bridge: Queue,
                  command_prefix: str = "!bridge ", max_attachment_bridge: int = 100 * 1024 * 1024):
@@ -46,6 +53,10 @@ class DiscordProtocol(CommandHandler):
         self._webhooks: dict[int, discord.Webhook] = {}
         self._webhook_user_ids: set[int] = set()
         self._sent_message_ids = RecentIds()
+        self._perm_warns: dict[tuple[str, str], float] = {}
+        self._voice_links: dict[str, DiscordVoiceConnection] = {}
+        self._guild_voice_rooms: dict[int, str] = {}
+        self._known_bot_ids: set[int] = set()
 
         self.bot.event(self.on_ready)
         self.bot.event(self.on_message)
@@ -54,14 +65,21 @@ class DiscordProtocol(CommandHandler):
         self.bot.event(self.on_typing)
         self.bot.event(self.on_thread_create)
         self.bot.event(self.on_thread_delete)
+        self.bot.event(self.on_raw_voice_state_update)
 
     async def on_ready(self):
         bot_id = self.bot.user.id
+        self._known_bot_ids.add(bot_id)
         logger.info("Connected to Discord")
         logger.info(
             f"Invite: https://discord.com/oauth2/authorize"
             f"?client_id={bot_id}&permissions=8831554465295680"
         )
+        for guild in self.bot.guilds:
+            for channel in guild.voice_channels:
+                humans = self._count_humans(channel)
+                if humans > 0:
+                    self.emit_voice_state(str(channel.id), human_count=humans)
 
     async def list_channels(self) -> list[ChannelInfo]:
         channels = []
@@ -72,6 +90,14 @@ class DiscordProtocol(CommandHandler):
                     name=channel.name,
                     category=channel.category.name if channel.category else None,
                     guild=guild.name,
+                ))
+            for channel in guild.voice_channels:
+                channels.append(ChannelInfo(
+                    id=str(channel.id),
+                    name=channel.name,
+                    category=channel.category.name if channel.category else None,
+                    guild=guild.name,
+                    kind="voice",
                 ))
             # TODO: Figure it out
             try:
@@ -87,6 +113,211 @@ class DiscordProtocol(CommandHandler):
                     guild=guild.name,
                 ))
         return channels
+
+    def _channel_kind(self, room_id: str) -> ChannelKind:
+        try:
+            channel = self.bot.get_channel(int(room_id))
+        except ValueError:
+            return "text"
+        if isinstance(channel, discord.VoiceChannel):
+            return "voice"
+        return "text"
+
+    def _channel_exists(self, room_id: str) -> bool:
+        try:
+            return self.bot.get_channel(int(room_id)) is not None
+        except ValueError:
+            return False
+
+    def _author_voice_channel_id(self, message) -> str | None:
+        voice = getattr(message.author, "voice", None)
+        if voice and isinstance(voice.channel, discord.VoiceChannel):
+            return str(voice.channel.id)
+        return None
+
+    def _count_humans(self, channel: discord.VoiceChannel) -> int:
+        bot_id = self.bot.user.id if self.bot.user else None
+        count = 0
+        for uid in channel.voice_states:
+            if uid == bot_id or uid in self._known_bot_ids:
+                continue
+            member = channel.guild.get_member(uid)
+            if member is not None and member.bot:
+                self._known_bot_ids.add(uid)
+                continue
+            count += 1
+        return count
+
+    async def on_raw_voice_state_update(
+        self,
+        guild: discord.Guild,
+        user_id: int,
+        before_channel_id: int | None,
+        after_channel_id: int | None,
+        data: dict[str, Any],
+    ) -> None:
+        if before_channel_id == after_channel_id:
+            return
+
+        member = guild.get_member(user_id)
+        raw_user = (data.get("member") or {}).get("user") or {}
+        is_bot = (
+            (self.bot.user is not None and user_id == self.bot.user.id)
+            or user_id in self._known_bot_ids
+            or (member is not None and member.bot)
+            or bool(raw_user.get("bot", False))
+        )
+        if is_bot:
+            self._known_bot_ids.add(user_id)
+            if (
+                self.bot.user is not None
+                and user_id == self.bot.user.id
+                and before_channel_id is not None
+                and after_channel_id is None
+            ):
+                room_id = str(before_channel_id)
+                link = self._voice_links.pop(room_id, None)
+                if link is not None:
+                    self._guild_voice_rooms.pop(guild.id, None)
+                    await link.stop()
+            return
+
+        if before_channel_id is not None:
+            before_ch = guild.get_channel(before_channel_id)
+            if isinstance(before_ch, discord.VoiceChannel):
+                self.emit_voice_state(
+                    str(before_channel_id),
+                    human_count=self._count_humans(before_ch),
+                    user_id=str(user_id),
+                    joined=False,
+                )
+
+        if after_channel_id is not None:
+            after_ch = guild.get_channel(after_channel_id)
+            if isinstance(after_ch, discord.VoiceChannel):
+                self.emit_voice_state(
+                    str(after_channel_id),
+                    human_count=self._count_humans(after_ch),
+                    user_id=str(user_id),
+                    joined=True,
+                )
+
+    async def on_voice_state_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ) -> None:
+        guild = (
+            getattr(member, "guild", None)
+            or getattr(after.channel, "guild", None)
+            or getattr(before.channel, "guild", None)
+        )
+        if guild is None:
+            return
+        before_id = before.channel.id if before.channel else None
+        after_id = after.channel.id if after.channel else None
+        await self.on_raw_voice_state_update(
+            guild,
+            member.id,
+            before_id,
+            after_id,
+            {"member": {"user": {"bot": member.bot}}},
+        )
+
+    async def join_voice(self, room_id: str) -> None:
+        if hasattr(self.bot, "wait_until_ready"):
+            await self.bot.wait_until_ready()
+
+        existing = self._voice_links.get(room_id)
+        if existing is not None and existing.vc.is_connected():
+            return
+
+        channel = await self._resolve_channel(room_id)
+        if not isinstance(channel, discord.VoiceChannel):
+            logger.warning(
+                f"[{self.connection_id}] Cannot join voice: channel {room_id} is not a VoiceChannel"
+            )
+            return
+
+        ensure_opus_loaded()
+
+        me = getattr(channel.guild, "me", None)
+        if me is not None and hasattr(channel, "permissions_for"):
+            perms = channel.permissions_for(me)
+            if not perms.connect:
+                await self._warn_perm(
+                    channel, "Connect", "join this voice channel"
+                )
+                return
+            if not perms.speak:
+                await self._warn_perm(
+                    channel,
+                    "Speak",
+                    "transmit bridged audio in this voice channel",
+                )
+
+        guild_id = channel.guild.id
+        prev_room_id = self._guild_voice_rooms.get(guild_id)
+        if prev_room_id is not None and prev_room_id != room_id:
+            logger.warning(
+                f"[{self.connection_id}] Already connected to voice channel "
+                f"{prev_room_id} in guild {channel.guild.name}; Discord only "
+                f"allows one voice connection per bot per guild, moving to {room_id}"
+            )
+            prev_link = self._voice_links.pop(prev_room_id, None)
+            if prev_link is not None:
+                await prev_link.stop()
+
+        guild_vc = channel.guild.voice_client
+        try:
+            if guild_vc is not None and guild_vc.is_connected():
+                if guild_vc.channel and guild_vc.channel.id != channel.id:
+                    await guild_vc.move_to(channel)
+                vc = guild_vc
+            else:
+                vc = await channel.connect(reconnect=True)
+        except discord.Forbidden as exc:
+            await self._warn_perm(
+                channel, "Connect / Speak", "join this voice channel", exc
+            )
+            return
+
+        bot_user_id = self.bot.user.id if self.bot.user else None
+        link = DiscordVoiceConnection(
+            vc,
+            room_id,
+            self.on_pcm,
+            bot_user_id=bot_user_id,
+        )
+        self._voice_links[room_id] = link
+        self._guild_voice_rooms[guild_id] = room_id
+        await link.start()
+        self.emit_voice_state(room_id, human_count=self._count_humans(channel))
+        logger.info(
+            f"[{self.connection_id}] Joined Discord voice channel "
+            f"#{channel.name} ({room_id}) [dave={vc.is_dave_connection()}]"
+        )
+
+    async def leave_voice(self, room_id: str | None = None) -> None:
+        if room_id is None:
+            for rid in list(self._voice_links):
+                await self.leave_voice(rid)
+            return
+
+        link = self._voice_links.pop(room_id, None)
+        if link is None:
+            return
+        guild_id = link.vc.guild.id if link.vc.guild else None
+        if guild_id is not None and self._guild_voice_rooms.get(guild_id) == room_id:
+            self._guild_voice_rooms.pop(guild_id, None)
+        await link.stop()
+        logger.info(f"[{self.connection_id}] Left Discord voice channel {room_id}")
+
+    async def send_pcm(self, room_id: str, pcm: bytes) -> None:
+        link = self._voice_links.get(room_id)
+        if link is not None:
+            link.push_pcm(pcm)
 
     async def _check_admin(self, message) -> bool:
         if not message.guild:
@@ -330,6 +561,58 @@ class DiscordProtocol(CommandHandler):
             ),
         ))
 
+    async def _warn_perm(
+        self,
+        channel: Any,
+        perm_name: str,
+        action_desc: str,
+        exc: Exception | None = None,
+    ) -> None:
+        """Notify the Discord channel (or a fallback guild channel) about a missing permission."""
+        if not self._should_warn_perm(str(channel.id), perm_name):
+            return
+        detail = f": {exc}" if exc is not None else ""
+        logger.warning(
+            f"[{self.connection_id}] Missing {perm_name} in channel "
+            f"{channel.id}{detail}"
+        )
+        direct_msg = (
+            f"!! **swald** cannot {action_desc} here: "
+            f"I need the **{perm_name}** permission in this channel. "
+            "Ask a server admin to grant it."
+        )
+        try:
+            await channel.send(direct_msg)
+            return
+        except (discord.HTTPException, AttributeError):
+            pass
+
+        guild = getattr(channel, "guild", None)
+        if guild is None:
+            return
+        fallback_msg = (
+            f"!! **swald** cannot {action_desc} in <#{channel.id}>: "
+            f"I need the **{perm_name}** permission there. "
+            "Ask a server admin to grant it."
+        )
+        me = getattr(guild, "me", None)
+        candidates: list[Any] = []
+        sys_ch = getattr(guild, "system_channel", None)
+        if sys_ch is not None:
+            candidates.append(sys_ch)
+        for text_ch in getattr(guild, "text_channels", []):
+            if text_ch not in candidates:
+                candidates.append(text_ch)
+        for target in candidates:
+            if me is not None and hasattr(target, "permissions_for"):
+                if not target.permissions_for(me).send_messages:
+                    continue
+            try:
+                await target.send(fallback_msg)
+                return
+            except discord.HTTPException:
+                continue
+
     async def _get_webhook(
         self, channel: discord.TextChannel | discord.ForumChannel
     ) -> discord.Webhook:
@@ -357,7 +640,18 @@ class DiscordProtocol(CommandHandler):
             channel = channel.parent
         if channel is None:
             raise ValueError(f"Parent channel of thread {room_id} not found")
-        webhook = await self._get_webhook(channel)
+        try:
+            webhook = await self._get_webhook(channel)
+        except discord.HTTPException as e:
+            if getattr(e, "code", None) == 50013 or getattr(e, "status", None) == 403:
+                await self._warn_perm(
+                    channel,
+                    "Manage Webhooks",
+                    "relay messages from other platforms",
+                    e,
+                )
+                return None
+            raise
 
         files = []
         extra_content_parts = []

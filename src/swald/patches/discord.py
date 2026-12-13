@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import struct
 from typing import Any
 
 import discord
@@ -197,6 +198,131 @@ async def patched_send(
     return msg
 
 
+def _apply_voice_patches() -> None:
+    from discord import utils as discord_utils
+    from discord.state import ConnectionState
+    from discord.voice.client import VoiceClient
+    from discord.voice.enums import OpCodes
+    from discord.voice.gateway import VoiceWebSocket
+    from discord.voice.state import VoiceConnectionState
+
+    if getattr(VoiceClient, "_swald_voice_patched", False):
+        return
+
+    orig_parse_voice_state = ConnectionState.parse_voice_state_update
+
+    def patched_parse_voice_state_update(self, data: dict[str, Any]) -> None:
+        guild_id = discord_utils._get_as_snowflake(data, "guild_id")
+        guild = self._get_guild(guild_id)
+        user_id = int(data["user_id"])
+        before_vs = guild._voice_states.get(user_id) if guild is not None else None
+        before_ch_id = before_vs.channel.id if before_vs and before_vs.channel else None
+
+        orig_parse_voice_state(self, data)
+
+        if guild is not None:
+            after_vs = guild._voice_states.get(user_id)
+            after_ch_id = after_vs.channel.id if after_vs and after_vs.channel else None
+            if before_ch_id != after_ch_id:
+                self.dispatch(
+                    "raw_voice_state_update",
+                    guild,
+                    user_id,
+                    before_ch_id,
+                    after_ch_id,
+                    data,
+                )
+
+    def patched_remove_ssrc(self, *, user_id: int) -> None:
+        ssrc = self._id_to_ssrc.pop(user_id, None)
+        if ssrc:
+            if self._reader:
+                self._reader.speaking_timer.drop_ssrc(ssrc)
+            self._ssrc_to_id.pop(ssrc, None)
+
+    orig_execute = VoiceConnectionState.execute_dave_transition
+
+    async def patched_execute_dave_transition(self, transition: int) -> None:
+        session = self.dave_session
+        pending = self.dave_pending_transition
+        if (
+            session is not None
+            and hasattr(session, "execute_transition")
+            and ((pending and transition == pending["transition_id"]) or transition == 0)
+        ):
+            session.execute_transition(transition)
+        await orig_execute(self, transition)
+
+    orig_recv_msg = VoiceWebSocket.received_message
+
+    async def patched_received_message(self, msg: dict[str, Any]) -> None:
+        state = self.state
+        if (
+            msg.get("op") == OpCodes.dave_prepare_transition
+            and state.dave_session is not None
+            and hasattr(state.dave_session, "prepare_transition")
+        ):
+            data = msg.get("d", {})
+            state.dave_session.prepare_transition(
+                data["transition_id"], data["protocol_version"]
+            )
+        await orig_recv_msg(self, msg)
+
+    orig_recv_bin = VoiceWebSocket.received_binary_message
+
+    async def patched_received_binary_message(self, msg: bytes) -> None:
+        if len(msg) < 3:
+            return
+        op = msg[2]
+        state = self.state
+        session = state.dave_session
+        if session is not None and op in (
+            OpCodes.mls_commit_transition,
+            OpCodes.mls_welcome,
+        ):
+            self.seq_ack = struct.unpack_from(">H", msg, 0)[0]
+            transt_id = struct.unpack_from(">H", msg, 3)[0]
+            try:
+                if op == OpCodes.mls_commit_transition:
+                    should_prepare = session.process_commit(msg[5:])
+                else:
+                    session.process_welcome(msg[5:])
+                    should_prepare = True
+
+                if should_prepare is not False and hasattr(
+                    session, "prepare_transition"
+                ):
+                    session.prepare_transition(
+                        transt_id, state.dave_protocol_version
+                    )
+
+                if transt_id == 0:
+                    if hasattr(session, "execute_transition"):
+                        session.execute_transition(0)
+                else:
+                    state.dave_pending_transition = {
+                        "transition_id": transt_id,
+                        "protocol_version": state.dave_protocol_version,
+                    }
+                    await self.send_dave_transition_ready(transt_id)
+            except (ValueError, RuntimeError) as exc:
+                logger.debug(
+                    "Recovering DAVE session after MLS op %s error: %s", op, exc
+                )
+                await state.recover_dave_from_invalid_commit(transt_id)
+            return
+
+        await orig_recv_bin(self, msg)
+
+    ConnectionState.parse_voice_state_update = patched_parse_voice_state_update
+    VoiceClient._remove_ssrc = patched_remove_ssrc
+    VoiceConnectionState.execute_dave_transition = patched_execute_dave_transition
+    VoiceWebSocket.received_message = patched_received_message
+    VoiceWebSocket.received_binary_message = patched_received_binary_message
+    VoiceClient._swald_voice_patched = True
+
+
 def apply():
     AsyncWebhookAdapter.execute_webhook = patched_execute_webhook
     Webhook.send = patched_send
+    _apply_voice_patches()

@@ -11,6 +11,7 @@ import fluxer
 from swald.ipc import (
     AttachmentPayload,
     ChannelInfo,
+    ChannelKind,
     MessageDeleted,
     MessageEdited,
     MessagePayload,
@@ -25,13 +26,16 @@ from swald.ipc import (
 from swald.patches.fluxer import THREAD_TYPES
 from swald.patches.fluxer import Channel as FluxerChannel
 from swald.protocols.commands import CommandHandler
+from swald.protocols.livekit_voice import LiveKitVoiceConnection
+from swald.protocols.voice import VoiceAdapter
 from swald.recent import RecentIds
 
 logger = logging.getLogger(__name__)
 
 
-class FluxerProtocol(CommandHandler):
+class FluxerProtocol(CommandHandler, VoiceAdapter):
     PLATFORM_MAX_ATTACHMENT = 500 * 1024 * 1024
+    supports_voice = True
 
     def __init__(self, token: str, connection_id: str, to_bridge: Queue,
                  command_prefix: str = "!bridge ", max_attachment_bridge: int = 100 * 1024 * 1024,
@@ -48,24 +52,51 @@ class FluxerProtocol(CommandHandler):
         self.bot = fluxer.Bot(**bot_kwargs)
         self._webhooks: dict[str, fluxer.Webhook] = {}
         self._webhook_user_ids: set[int] = set()
-        self._perm_warns: dict[str, float] = {}
+        self._perm_warns: dict[tuple[str, str], float] = {}
         self._sent_message_ids = RecentIds()
+        self._ready_event = asyncio.Event()
+        self._voice_links: dict[str, tuple[Any, LiveKitVoiceConnection]] = {}
+        self._guild_voice_rooms: dict[int, str] = {}
+        self._user_voice_channel: dict[int, tuple[int, int]] = {}
+        self._known_bot_ids: set[int] = set()
 
         self.bot.event(self.on_ready)
+        self.bot.event(self.on_guild_join)
         self.bot.event(self.on_message)
         self.bot.event(self.on_message_delete)
         self.bot.event(self.on_message_edit)
         self.bot.event(self.on_typing_start)
         self.bot.event(self.on_thread_create)
         self.bot.event(self.on_thread_delete)
+        self.bot.event(self.on_voice_state_update)
 
     async def on_ready(self):
         bot_id = self.bot.user.id
+        self._known_bot_ids.add(bot_id)
+        self._ready_event.set()
         logger.info("Connected to Fluxer")
         logger.info(
             f"Invite: https://web.canary.fluxer.app/oauth2/authorize"
             f"?client_id={bot_id}&scope=bot&permissions=8831554465295680"
         )
+        for guild in self.bot.guilds:
+            self._sync_guild_voice_states(guild.id)
+
+    async def on_guild_join(self, guild) -> None:
+        self._sync_guild_voice_states(guild.id)
+
+    def _sync_guild_voice_states(self, guild_id: int) -> None:
+        channel_counts: dict[int, int] = {}
+        for vs in self.bot.get_guild_voice_states(guild_id):
+            if vs.channel_id is None:
+                continue
+            self._user_voice_channel[vs.user_id] = (guild_id, vs.channel_id)
+            if self._is_bot_voice_state(vs):
+                continue
+            channel_counts[vs.channel_id] = channel_counts.get(vs.channel_id, 0) + 1
+        for channel_id, humans in channel_counts.items():
+            if humans > 0:
+                self.emit_voice_state(str(channel_id), human_count=humans)
 
     async def list_channels(self) -> list[ChannelInfo]:
         channels = []
@@ -74,10 +105,14 @@ class FluxerProtocol(CommandHandler):
                 ch.id: ch for ch in self.bot.guild_channels(guild.id)
             }
             for channel in guild_channels.values():
-                if channel.type not in (
+                if channel.is_voice_channel:
+                    kind: ChannelKind = "voice"
+                elif channel.type in (
                     fluxer.ChannelType.GUILD_TEXT,
                     fluxer.ChannelType.GUILD_ANNOUNCEMENT,
-                ) and not channel.is_thread:
+                ) or channel.is_thread:
+                    kind = "text"
+                else:
                     continue
                 category = None
                 if channel.parent_id and channel.parent_id in guild_channels:
@@ -87,8 +122,228 @@ class FluxerProtocol(CommandHandler):
                     name=channel.name,
                     category=category,
                     guild=guild.name,
+                    kind=kind,
                 ))
         return channels
+
+    def _channel_kind(self, room_id: str) -> ChannelKind:
+        try:
+            channel = self.bot.get_channel(int(room_id))
+        except ValueError:
+            return "text"
+        if channel is not None and channel.is_voice_channel:
+            return "voice"
+        return "text"
+
+    def _channel_exists(self, room_id: str) -> bool:
+        try:
+            return self.bot.get_channel(int(room_id)) is not None
+        except ValueError:
+            return False
+
+    def _author_voice_channel_id(self, message) -> str | None:
+        guild = getattr(message, "guild", None)
+        author = getattr(message, "author", None)
+        if guild is None or author is None:
+            return None
+        vs = self.bot.get_voice_state(guild.id, author.id)
+        if vs is not None and vs.channel_id is not None:
+            return str(vs.channel_id)
+        return None
+
+    def _is_bot_voice_state(self, vs) -> bool:
+        uid = vs.user_id
+        if self.bot.user is not None and uid == self.bot.user.id:
+            return True
+        if uid in self._known_bot_ids or uid in self._webhook_user_ids:
+            return True
+        member = getattr(vs, "member", None)
+        member_user = getattr(member, "user", None)
+        if member_user is not None and getattr(member_user, "bot", False):
+            self._known_bot_ids.add(uid)
+            return True
+        return False
+
+    def _count_humans(self, guild_id: int, channel_id: int) -> int:
+        count = 0
+        for vs in self.bot.get_guild_voice_states(guild_id):
+            if vs.channel_id == channel_id and not self._is_bot_voice_state(vs):
+                count += 1
+        return count
+
+    async def on_voice_state_update(self, voice_state: fluxer.VoiceState) -> None:
+        uid = voice_state.user_id
+        guild_id = voice_state.guild_id
+        channel_id = voice_state.channel_id
+        prev = self._user_voice_channel.get(uid)
+
+        if guild_id is not None and channel_id is not None:
+            self._user_voice_channel[uid] = (guild_id, channel_id)
+        else:
+            self._user_voice_channel.pop(uid, None)
+
+        if self._is_bot_voice_state(voice_state):
+            if (
+                self.bot.user is not None
+                and uid == self.bot.user.id
+                and channel_id is None
+                and guild_id is not None
+            ):
+                active_room = self._guild_voice_rooms.pop(guild_id, None)
+                if active_room is not None:
+                    entry = self._voice_links.pop(active_room, None)
+                    if entry is not None:
+                        _vc, link = entry
+                        await link.stop()
+            return
+
+        if prev is not None and prev != (guild_id, channel_id):
+            old_guild_id, old_channel_id = prev
+            self.emit_voice_state(
+                str(old_channel_id),
+                human_count=self._count_humans(old_guild_id, old_channel_id),
+                user_id=str(uid),
+                joined=False,
+            )
+
+        if (
+            guild_id is not None
+            and channel_id is not None
+            and prev != (guild_id, channel_id)
+        ):
+            self.emit_voice_state(
+                str(channel_id),
+                human_count=self._count_humans(guild_id, channel_id),
+                user_id=str(uid),
+                joined=True,
+            )
+
+    async def join_voice(self, room_id: str) -> None:
+        if not self._ready_event.is_set() and getattr(self.bot, "user", None) is None:
+            try:
+                await asyncio.wait_for(self._ready_event.wait(), timeout=15.0)
+            except TimeoutError:
+                pass
+
+        existing = self._voice_links.get(room_id)
+        if existing is not None and existing[0].is_connected:
+            return
+
+        try:
+            channel_int = int(room_id)
+        except ValueError:
+            logger.warning(f"[{self.connection_id}] Invalid Fluxer voice channel ID: {room_id}")
+            return
+
+        channel = self.bot.get_channel(channel_int)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(str(room_id))
+            except (fluxer.NotFound, fluxer.Forbidden, fluxer.HTTPException):
+                logger.warning(
+                    f"[{self.connection_id}] Cannot join voice: channel {room_id} not found"
+                )
+                return
+
+        if not channel.is_voice_channel or channel.guild_id is None:
+            logger.warning(
+                f"[{self.connection_id}] Cannot join voice: channel {room_id} is not a guild voice channel"
+            )
+            return
+
+        guild_id = channel.guild_id
+        prev_room_id = self._guild_voice_rooms.get(guild_id)
+        if prev_room_id is not None and prev_room_id != room_id:
+            logger.warning(
+                f"[{self.connection_id}] Already connected to voice channel "
+                f"{prev_room_id} in guild {guild_id}; leaving before joining {room_id}"
+            )
+            await self.leave_voice(prev_room_id)
+
+        try:
+            vc = await self.bot.join_voice(guild_id, channel.id)
+        except fluxer.Forbidden as exc:
+            await self._warn_perm(
+                room_id,
+                "Connect / Speak",
+                "join this voice channel",
+                exc,
+                channel=channel,
+            )
+            return
+        except fluxer.HTTPException as exc:
+            if getattr(exc, "status", None) == 403 or getattr(exc, "code", None) == 50013:
+                await self._warn_perm(
+                    room_id,
+                    "Connect / Speak",
+                    "join this voice channel",
+                    exc,
+                    channel=channel,
+                )
+                return
+            raise
+        except TimeoutError:
+            if hasattr(self.bot, "_pending_voice"):
+                self.bot._pending_voice.pop(guild_id, None)
+            logger.warning(
+                f"[{self.connection_id}] Timeout connecting to Fluxer voice channel {room_id}"
+            )
+            return
+
+        room = getattr(vc, "room", None) or getattr(vc, "_room", None)
+        if room is None:
+            logger.warning(
+                f"[{self.connection_id}] Fluxer VoiceClient has no LiveKit Room for {room_id}"
+            )
+            await vc.disconnect()
+            return
+
+        bot_id = str(self.bot.user.id) if self.bot.user is not None else None
+        link = LiveKitVoiceConnection(
+            room,
+            room_id,
+            self.on_pcm,
+            bot_identity=bot_id,
+            disconnect_on_stop=False,
+        )
+        await link.start(publish=True)
+        self._voice_links[room_id] = (vc, link)
+        self._guild_voice_rooms[guild_id] = room_id
+        self.emit_voice_state(
+            room_id, human_count=self._count_humans(guild_id, channel.id)
+        )
+        logger.info(
+            f"[{self.connection_id}] Joined Fluxer voice channel "
+            f"#{channel.name} ({room_id})"
+        )
+
+    async def leave_voice(self, room_id: str | None = None) -> None:
+        if room_id is None:
+            for rid in list(self._voice_links):
+                await self.leave_voice(rid)
+            return
+
+        entry = self._voice_links.pop(room_id, None)
+        if entry is None:
+            return
+        vc, link = entry
+        guild_id = getattr(vc, "guild_id", None)
+        if guild_id is not None and self._guild_voice_rooms.get(guild_id) == room_id:
+            self._guild_voice_rooms.pop(guild_id, None)
+        await link.stop()
+        try:
+            await vc.disconnect()
+        except Exception:
+            logger.debug(
+                f"[{self.connection_id}] Error disconnecting Fluxer VoiceClient {room_id}",
+                exc_info=True,
+            )
+        logger.info(f"[{self.connection_id}] Left Fluxer voice channel {room_id}")
+
+    async def send_pcm(self, room_id: str, pcm: bytes) -> None:
+        entry = self._voice_links.get(room_id)
+        if entry is not None:
+            await entry[1].push_pcm(pcm)
 
     async def _check_admin(self, message) -> bool:
         if not hasattr(message, "guild") or not message.guild:
@@ -362,27 +617,69 @@ class FluxerProtocol(CommandHandler):
         webhook = await self._get_webhook(str(channel.id))
         return webhook, None
 
-    async def _warn_webhook_perm(self, channel_id: int | str, exc: Exception):
-        """Tell the channel why messages are not relayed.  """
-        import time
-
-        channel = self.bot.get_channel(int(channel_id))
-        now = time.monotonic()
-        if channel is None or now - self._perm_warns.get(str(channel_id), 0.0) < 600:
+    async def _warn_perm(
+        self,
+        channel_id: int | str,
+        perm_name: str,
+        action_desc: str,
+        exc: Exception | None = None,
+        *,
+        channel: Any = None,
+    ) -> None:
+        """Tell the Fluxer channel why an action failed."""
+        if not self._should_warn_perm(str(channel_id), perm_name):
             return
-        self._perm_warns[str(channel_id)] = now
+        if channel is None:
+            try:
+                channel = self.bot.get_channel(int(channel_id))
+            except ValueError:
+                channel = None
+        detail = f": {exc}" if exc is not None else ""
         logger.warning(
-            f"[{self.connection_id}] Missing permissions for webhooks in "
-            f"channel {channel_id}: {exc}"
+            f"[{self.connection_id}] Missing {perm_name} in channel "
+            f"{channel_id}{detail}"
         )
-        try:
-            await channel.send(
-                "!! **swald** cannot relay messages from other platforms here: "
-                "I need the **Manage Webhooks** permission in this channel. "
-                "Ask a server admin to grant it."
-            )
-        except Exception:
-            pass
+        direct_msg = (
+            f"!! **swald** cannot {action_desc} here: "
+            f"I need the **{perm_name}** permission in this channel. "
+            "Ask a server admin to grant it."
+        )
+        if channel is not None and hasattr(channel, "send"):
+            try:
+                await channel.send(direct_msg)
+                return
+            except (fluxer.HTTPException, AttributeError):
+                pass
+
+        guild_id = getattr(channel, "guild_id", None) if channel is not None else None
+        if guild_id is None or not hasattr(self.bot, "guild_channels"):
+            return
+        fallback_msg = (
+            f"!! **swald** cannot {action_desc} in <#{channel_id}>: "
+            f"I need the **{perm_name}** permission there. "
+            "Ask a server admin to grant it."
+        )
+        for ch in self.bot.guild_channels(guild_id):
+            if str(ch.id) == str(channel_id):
+                continue
+            if ch.type in (
+                fluxer.ChannelType.GUILD_TEXT,
+                fluxer.ChannelType.GUILD_ANNOUNCEMENT,
+            ):
+                try:
+                    await ch.send(fallback_msg)
+                    return
+                except fluxer.HTTPException:
+                    continue
+
+    async def _warn_webhook_perm(self, channel_id: int | str, exc: Exception):
+        """Tell the channel why messages are not relayed."""
+        await self._warn_perm(
+            channel_id,
+            "Manage Webhooks",
+            "relay messages from other platforms",
+            exc,
+        )
 
     async def send_message(self, room_id: str, message, reply_to: str | None = None) -> str | None:
         try:

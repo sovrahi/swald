@@ -11,6 +11,7 @@ from swald.database import Database
 from swald.ipc import (
     AttachmentPayload,
     ChannelInfo,
+    ChannelKind,
     ChannelsList,
     CommandRequest,
     CommandResponse,
@@ -30,7 +31,16 @@ from swald.ipc import (
     ThreadDeleted,
     TypingReceived,
     UserPayload,
+    VoiceAudioFrame,
+    VoiceJoin,
+    VoiceLeave,
+    VoiceStateUpdate,
     WebhookMessageReceived,
+)
+from swald.voice import (
+    DEFAULT_VOICE_IDLE_SECONDS,
+    VOICE_FRAME_DURATION_MS,
+    VoiceSession,
 )
 
 logger = logging.getLogger(__name__)
@@ -50,6 +60,7 @@ class Bridge:
         self.prefix = prefix
         self.protocol_queues: dict[str, multiprocessing.Queue] = {}
         self.protocol_from_queues: dict[str, multiprocessing.Queue] = {}
+        self.protocol_types: dict[str, str] = {}
         self._send_counter = 0
         self._pending_sends: dict[int, asyncio.Future] = {}
         self._pending_creates: dict[int, asyncio.Future] = {}
@@ -65,6 +76,16 @@ class Bridge:
         self._OWN_THREAD_TTL = 3600
         self._recent_thread_creates: dict[tuple[str, str, str], float] = {}
         self._RECENT_CREATE_TTL = 120
+        self._room_kinds: dict[tuple[str, str], ChannelKind] = {}
+        self._room_guilds: dict[tuple[str, str], str | None] = {}
+        self._bridge_kinds: dict[str, ChannelKind] = {}
+        self._code_kinds: dict[str, ChannelKind] = {}
+        self._voice_participants: dict[tuple[str, str], set[str]] = {}
+        self._voice_counts: dict[tuple[str, str], int] = {}
+        self._voice_sessions: dict[str, VoiceSession] = {}
+        self._voice_room_to_bridge: dict[tuple[str, str], str] = {}
+        self._voice_mixer_task: asyncio.Task | None = None
+        self._voice_idle_seconds: float = DEFAULT_VOICE_IDLE_SECONDS
 
     def _remember_own_thread(self, connection_id: str, thread_id: str) -> None:
         now = time.monotonic()
@@ -99,15 +120,32 @@ class Bridge:
         connection_id: str,
         to_bridge: multiprocessing.Queue,
         from_bridge: multiprocessing.Queue,
+        protocol_type: str | None = None,
     ):
         self.protocol_queues[connection_id] = to_bridge
         self.protocol_from_queues[connection_id] = from_bridge
+        if protocol_type is not None:
+            self.protocol_types[connection_id] = protocol_type
 
     def _from_queue(self, connection_id: str) -> multiprocessing.Queue | None:
         return self.protocol_from_queues.get(connection_id)
 
+    def _is_spacebar(self, connection_id: str) -> bool:
+        return self.protocol_types.get(connection_id) == "spacebar"
+
+    async def close(self) -> None:
+        for bridge_id in list(self._voice_sessions):
+            self._leave_voice_session(bridge_id)
+        if self._voice_mixer_task is not None:
+            self._voice_mixer_task.cancel()
+            self._voice_mixer_task = None
+
     async def handle_event(self, event):
-        if isinstance(event, SendMessageResult):
+        if isinstance(event, VoiceAudioFrame):
+            self._on_voice_audio_frame(event)
+        elif isinstance(event, VoiceStateUpdate):
+            await self._on_voice_state_update(event)
+        elif isinstance(event, SendMessageResult):
             self._resolve_send(event)
         elif isinstance(event, CreateThreadResult):
             self._resolve_create(event)
@@ -264,10 +302,12 @@ class Bridge:
         )
 
         for bridge_id in matching_bridges:
-            connections = await self.database.get_bridge_connections(bridge_id)
+            rooms = await self.database.get_bridge_rooms(bridge_id)
 
-            for target_conn_id, target_room_id in connections.items():
-                if target_conn_id == event.connection_id:
+            for target_conn_id, target_room_id in rooms:
+                if (target_conn_id, target_room_id) == (
+                    event.connection_id, event.parent_room_id
+                ):
                     continue
 
                 queue = self._from_queue(target_conn_id)
@@ -471,10 +511,12 @@ class Bridge:
             ):
                 continue
 
-            connections = await self.database.get_bridge_connections(bridge_id)
+            rooms = await self.database.get_bridge_rooms(bridge_id)
 
-            for target_conn_id, target_room_id in connections.items():
-                if target_conn_id == event.connection_id:
+            for target_conn_id, target_room_id in rooms:
+                if (target_conn_id, target_room_id) == (
+                    event.connection_id, msg.room_id
+                ):
                     continue
 
                 queue = self._from_queue(target_conn_id)
@@ -615,17 +657,17 @@ class Bridge:
                     f"{link['linked_connection_id']}"
                 )
                 continue
-            room_id = await self.database.get_room_id(
+            room_ids = await self.database.get_room_ids(
                 link["bridge_id"], link["linked_connection_id"]
             )
-            if room_id:
+            for target_room_id in room_ids:
                 logger.info(
                     f"[bridge] Propagating delete to "
-                    f"{link['linked_connection_id']}:{room_id} "
+                    f"{link['linked_connection_id']}:{target_room_id} "
                     f"message {link['linked_message_id']}"
                 )
                 queue.put(DeleteMessage(
-                    room_id=room_id,
+                    room_id=target_room_id,
                     message_id=link["linked_message_id"],
                 ))
 
@@ -643,17 +685,17 @@ class Bridge:
             queue = self._from_queue(link["linked_connection_id"])
             if not queue:
                 continue
-            room_id = await self.database.get_room_id(
+            room_ids = await self.database.get_room_ids(
                 link["bridge_id"], link["linked_connection_id"]
             )
-            if room_id:
+            for target_room_id in room_ids:
                 logger.info(
                     f"[bridge] Propagating edit to "
-                    f"{link['linked_connection_id']}:{room_id} "
+                    f"{link['linked_connection_id']}:{target_room_id} "
                     f"message {link['linked_message_id']}"
                 )
                 queue.put(EditMessage(
-                    room_id=room_id,
+                    room_id=target_room_id,
                     message_id=link["linked_message_id"],
                     content=event.content,
                 ))
@@ -663,16 +705,18 @@ class Bridge:
             event.connection_id, event.room_id
         )
         for bridge_id in matching_bridges:
-            connections = await self.database.get_bridge_connections(bridge_id)
-            for target_conn_id, target_room_id in connections.items():
-                if target_conn_id == event.connection_id:
+            rooms = await self.database.get_bridge_rooms(bridge_id)
+            for target_conn_id, target_room_id in rooms:
+                if (target_conn_id, target_room_id) == (
+                    event.connection_id, event.room_id
+                ):
                     continue
                 queue = self._from_queue(target_conn_id)
                 if queue:
                     queue.put(SendTyping(room_id=target_room_id))
 
     async def _request_list_channels(
-        self, connection_id: str
+        self, connection_id: str, timeout: float = 10.0
     ) -> list[ChannelInfo]:
         queue = self._from_queue(connection_id)
         if not queue:
@@ -687,13 +731,230 @@ class Bridge:
         queue.put(ListChannels(request_id=request_id))
 
         try:
-            return await asyncio.wait_for(future, timeout=10)
+            channels = await asyncio.wait_for(future, timeout=timeout)
         except TimeoutError:
             self._pending_lists.pop(request_id, None)
             logger.warning(
                 f"[bridge] Timeout listing channels on {connection_id}"
             )
             return []
+        for ch in channels:
+            self._room_kinds[(connection_id, ch.id)] = ch.kind
+            self._room_guilds[(connection_id, ch.id)] = ch.guild
+        return channels
+
+    async def _count_session_guilds(self, rooms: set[tuple[str, str]]) -> int:
+        missing_conns = sorted(
+            {cid for cid, rid in rooms if (cid, rid) not in self._room_guilds}
+        )
+        if missing_conns:
+            await asyncio.gather(
+                *(self._request_list_channels(cid, timeout=2.0) for cid in missing_conns)
+            )
+        guilds = {
+            (cid, self._room_guilds.get((cid, rid)) or rid)
+            for cid, rid in rooms
+        }
+        return len(guilds)
+
+    async def _get_room_kind(
+        self, connection_id: str, room_id: str
+    ) -> ChannelKind:
+        cached = self._room_kinds.get((connection_id, room_id))
+        if cached is not None:
+            return cached
+        await self._request_list_channels(connection_id)
+        return self._room_kinds.get((connection_id, room_id), "text")
+
+    async def _get_bridge_kind(self, bridge_id: str) -> ChannelKind | None:
+        cached = self._bridge_kinds.get(bridge_id)
+        if cached is not None:
+            return cached
+        rooms = await self.database.get_bridge_rooms(bridge_id)
+        for cid, rid in rooms:
+            kind = self._room_kinds.get((cid, rid))
+            if kind is not None:
+                self._bridge_kinds[bridge_id] = kind
+                return kind
+        for cid, rid in rooms:
+            kind = await self._get_room_kind(cid, rid)
+            self._bridge_kinds[bridge_id] = kind
+            return kind
+        return None
+
+    def _on_voice_audio_frame(self, event: VoiceAudioFrame) -> None:
+        room_key = (event.connection_id, event.room_id)
+        bridge_id = self._voice_room_to_bridge.get(room_key)
+        if not bridge_id:
+            return
+        session = self._voice_sessions.get(bridge_id)
+        if session:
+            session.mixer.push(
+                room_key, event.pcm, speaker_id=event.speaker_id
+            )
+
+    async def _on_voice_state_update(self, event: VoiceStateUpdate) -> None:
+        key = (event.connection_id, event.room_id)
+        self._room_kinds[key] = "voice"
+
+        if event.user_id is not None and event.joined is not None:
+            users = self._voice_participants.setdefault(key, set())
+            if event.joined:
+                users.add(event.user_id)
+            else:
+                users.discard(event.user_id)
+
+        if event.human_count is not None:
+            self._voice_counts[key] = max(0, event.human_count)
+        else:
+            self._voice_counts[key] = len(
+                self._voice_participants.get(key, set())
+            )
+
+        bridges = await self.database.get_matching_bridges(
+            event.connection_id, event.room_id
+        )
+        for bridge_id in bridges:
+            rooms = await self.database.get_bridge_rooms(bridge_id)
+            total_humans = sum(
+                self._voice_counts.get((cid, rid), 0)
+                for cid, rid in rooms
+            )
+            if total_humans > 0:
+                await self._ensure_voice_session(bridge_id, rooms)
+            elif bridge_id in self._voice_sessions:
+                self._schedule_voice_idle_leave(bridge_id)
+
+    async def _ensure_voice_session(
+        self,
+        bridge_id: str,
+        rooms: list[tuple[str, str]],
+        manual: bool = False,
+    ) -> VoiceSession | None:
+        voice_rooms = {
+            (cid, rid)
+            for cid, rid in rooms
+            if not self._is_spacebar(cid)
+        }
+        if len(voice_rooms) < 2 and not manual:
+            return None
+
+        session = self._voice_sessions.get(bridge_id)
+        if session is None:
+            session = VoiceSession(
+                bridge_id=bridge_id,
+                rooms=set(voice_rooms),
+                manual=manual,
+            )
+            self._voice_sessions[bridge_id] = session
+        else:
+            session.rooms = set(voice_rooms)
+            session.manual = session.manual or manual
+
+        if session.idle_handle is not None:
+            session.idle_handle.cancel()
+            session.idle_handle = None
+
+        for cid, rid in voice_rooms:
+            room_key = (cid, rid)
+            self._voice_room_to_bridge[room_key] = bridge_id
+            if room_key not in session.joined:
+                q = self._from_queue(cid)
+                if q:
+                    q.put(VoiceJoin(room_id=rid))
+                    session.joined.add(room_key)
+
+        self._start_voice_mixer_if_needed()
+        total_humans = sum(self._voice_counts.get(rk, 0) for rk in voice_rooms)
+        if total_humans == 0:
+            self._schedule_voice_idle_leave(bridge_id)
+        return session
+
+    def _schedule_voice_idle_leave(self, bridge_id: str) -> None:
+        session = self._voice_sessions.get(bridge_id)
+        if session is None or session.idle_handle is not None:
+            return
+        logger.info(
+            f"[bridge] Voice bridge {bridge_id} has no humans, "
+            f"leaving in {self._voice_idle_seconds:.0f}s"
+        )
+        loop = asyncio.get_running_loop()
+        session.idle_handle = loop.call_later(
+            self._voice_idle_seconds,
+            self._leave_voice_session,
+            bridge_id,
+        )
+
+    def _leave_voice_session(self, bridge_id: str) -> None:
+        session = self._voice_sessions.pop(bridge_id, None)
+        if session is None:
+            return
+        logger.info(f"[bridge] Leaving voice bridge {bridge_id}")
+        if session.idle_handle is not None:
+            session.idle_handle.cancel()
+            session.idle_handle = None
+        for cid, rid in session.joined:
+            self._voice_room_to_bridge.pop((cid, rid), None)
+            q = self._from_queue(cid)
+            if q:
+                q.put(VoiceLeave(room_id=rid))
+        session.mixer.clear()
+        if not self._voice_sessions and self._voice_mixer_task is not None:
+            self._voice_mixer_task.cancel()
+            self._voice_mixer_task = None
+
+    def _remove_connection_from_voice_session(
+        self, bridge_id: str, connection_id: str, room_id: str
+    ) -> None:
+        session = self._voice_sessions.get(bridge_id)
+        if session is None:
+            return
+        room_key = (connection_id, room_id)
+        session.rooms.discard(room_key)
+        was_joined = room_key in session.joined
+        session.joined.discard(room_key)
+        self._voice_room_to_bridge.pop(room_key, None)
+        session.mixer.remove_source(room_key)
+        if was_joined:
+            q = self._from_queue(connection_id)
+            if q:
+                q.put(VoiceLeave(room_id=room_id))
+        if (len(session.joined) < 2 and not session.manual) or not session.joined:
+            self._leave_voice_session(bridge_id)
+
+    def _start_voice_mixer_if_needed(self) -> None:
+        if self._voice_mixer_task is not None and not self._voice_mixer_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._voice_mixer_task = loop.create_task(self._voice_mixer_loop())
+
+    async def _voice_mixer_loop(self) -> None:
+        frame_interval = VOICE_FRAME_DURATION_MS / 1000.0
+        next_tick = time.monotonic() + frame_interval
+        try:
+            while self._voice_sessions:
+                now = time.monotonic()
+                for session in list(self._voice_sessions.values()):
+                    outputs = session.mixer.tick(session.joined, now=now)
+                    for (target_cid, target_rid), mixed_pcm in outputs.items():
+                        q = self._from_queue(target_cid)
+                        if q:
+                            q.put(VoiceAudioFrame(
+                                room_id=target_rid,
+                                pcm=mixed_pcm,
+                            ))
+                delay = next_tick - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
+                else:
+                    await asyncio.sleep(0)
+                    next_tick = time.monotonic()
+                next_tick += frame_interval
+        except asyncio.CancelledError:
+            return
 
     async def _room_labels(
         self, conn_ids: list[str]
@@ -705,14 +966,15 @@ class Bridge:
         fetched = await asyncio.gather(*(fetch(c) for c in conn_ids))
         labels: dict[str, dict[str, str]] = {}
         for conn_id, channels in fetched:
-            by_name: dict[str, int] = {}
+            by_name: dict[tuple[str, str], int] = {}
             for ch in channels:
-                key = ch.name.casefold()
+                key = (ch.name.casefold(), ch.kind)
                 by_name[key] = by_name.get(key, 0) + 1
             mapping: dict[str, str] = {}
             for ch in channels:
-                label = f"`#{ch.name}`"
-                if by_name[ch.name.casefold()] > 1:
+                prefix = "VC " if ch.kind == "voice" else ""
+                label = f"{prefix}`#{ch.name}`"
+                if by_name[(ch.name.casefold(), ch.kind)] > 1:
                     label += f" (`…{ch.id[-4:]}`)"
                 mapping[ch.id] = label
             labels[conn_id] = mapping
@@ -727,31 +989,37 @@ class Bridge:
         return f"`{conn_id}:{room_id}`"
 
     async def _autolink(self, conn_id: str, bridge_id: str) -> str:
-        connections = await self.database.get_bridge_connections(bridge_id)
+        bridge_rooms = await self.database.get_bridge_rooms(bridge_id)
 
         all_channels: dict[str, list[ChannelInfo]] = {}
-        for conn_id_in_bridge in connections:
+        for conn_id_in_bridge in dict.fromkeys(cid for cid, _ in bridge_rooms):
             channels = await self._request_list_channels(conn_id_in_bridge)
             all_channels[conn_id_in_bridge] = channels
 
-        allowed_guilds: dict[str, set[str]] = {}
-        for conn_id_in_bridge, room_id in connections.items():
+        endpoints: list[tuple[str, str | None]] = []
+        seen_endpoints: set[tuple[str, str | None]] = set()
+        for conn_id_in_bridge, room_id in bridge_rooms:
             ch = next(
                 (c for c in all_channels[conn_id_in_bridge] if c.id == room_id),
                 None,
             )
-            if ch and ch.guild:
-                allowed_guilds.setdefault(conn_id_in_bridge, set()).add(ch.guild)
+            ep = (conn_id_in_bridge, ch.guild if ch else None)
+            if ep not in seen_endpoints:
+                seen_endpoints.add(ep)
+                endpoints.append(ep)
 
-        def guild_ok(conn: str, ch: ChannelInfo) -> bool:
-            allowed = allowed_guilds.get(conn)
-            return not allowed or not ch.guild or ch.guild in allowed
+        def endpoint_channels(ep: tuple[str, str | None]) -> list[ChannelInfo]:
+            cid, guild = ep
+            return [
+                c
+                for c in all_channels.get(cid, [])
+                if not guild or not c.guild or c.guild == guild
+            ]
 
         proposed: list[tuple[str, str, str, str, str]] = []
-        conn_ids = list(all_channels.keys())
 
         parent: dict[tuple[str, str], tuple[str, str]] = {}
-        root_conns: dict[tuple[str, str], set[str]] = {}
+        root_endpoints: dict[tuple[str, str], set[tuple[str, str | None]]] = {}
 
         def find(x: tuple[str, str]) -> tuple[str, str]:
             parent.setdefault(x, x)
@@ -761,31 +1029,37 @@ class Bridge:
             return x
 
         def try_link(
-            node_a: tuple[str, str], conn_a: str,
-            node_b: tuple[str, str], conn_b: str,
+            node_a: tuple[str, str], ep_a: tuple[str, str | None],
+            node_b: tuple[str, str], ep_b: tuple[str, str | None],
         ) -> bool:
             ra, rb = find(node_a), find(node_b)
             if ra == rb:
                 return False
-            conns_a = root_conns.get(ra, {conn_a})
-            conns_b = root_conns.get(rb, {conn_b})
-            if conns_a & conns_b:
+            eps_a = root_endpoints.get(ra, {ep_a})
+            eps_b = root_endpoints.get(rb, {ep_b})
+            if eps_a & eps_b:
                 return False
             parent[rb] = ra
-            root_conns[ra] = conns_a | conns_b
-            root_conns.pop(rb, None)
+            root_endpoints[ra] = eps_a | eps_b
+            root_endpoints.pop(rb, None)
             return True
 
-        for i, conn_a in enumerate(conn_ids):
-            for conn_b in conn_ids[i + 1:]:
-                channels_a = all_channels[conn_a]
-                channels_b = all_channels[conn_b]
+        for i, ep_a in enumerate(endpoints):
+            conn_a = ep_a[0]
+            channels_a = endpoint_channels(ep_a)
+            for ep_b in endpoints[i + 1:]:
+                conn_b = ep_b[0]
+                channels_b = endpoint_channels(ep_b)
 
                 for ch_a in channels_a:
-                    if not guild_ok(conn_a, ch_a):
-                        continue
                     for ch_b in channels_b:
-                        if not guild_ok(conn_b, ch_b):
+                        if (conn_a, ch_a.id) == (conn_b, ch_b.id):
+                            continue
+                        if ch_a.kind != ch_b.kind:
+                            continue
+                        if ch_a.kind == "voice" and (
+                            self._is_spacebar(conn_a) or self._is_spacebar(conn_b)
+                        ):
                             continue
                         if ch_a.name.casefold() != ch_b.name.casefold():
                             continue
@@ -801,18 +1075,16 @@ class Bridge:
                         )
                         already_linked = False
                         for eid in existing:
-                            econnections = await self.database.get_bridge_connections(
-                                eid
-                            )
-                            if conn_b in econnections and econnections[conn_b] == ch_b.id:
+                            erooms = await self.database.get_bridge_rooms(eid)
+                            if (conn_b, ch_b.id) in erooms:
                                 already_linked = True
                                 break
                         if already_linked:
                             continue
 
                         if not try_link(
-                            (conn_a, ch_a.id), conn_a,
-                            (conn_b, ch_b.id), conn_b,
+                            (conn_a, ch_a.id), ep_a,
+                            (conn_b, ch_b.id), ep_b,
                         ):
                             continue
 
@@ -932,6 +1204,17 @@ class Bridge:
         skipped = 0
         async with self.database.transaction():
             for bid, conn_a, room_a, conn_b, room_b in proposed:
+                kind_a = await self._get_room_kind(conn_a, room_a)
+                kind_b = await self._get_room_kind(conn_b, room_b)
+                if kind_a != kind_b:
+                    skipped += 1
+                    continue
+                if kind_a == "voice" and (
+                    self._is_spacebar(conn_a) or self._is_spacebar(conn_b)
+                ):
+                    skipped += 1
+                    continue
+
                 existing_a = await self.database.get_matching_bridges(conn_a, room_a)
                 existing_b = await self.database.get_matching_bridges(conn_b, room_b)
 
@@ -942,6 +1225,11 @@ class Bridge:
                 target_bridge = existing_a[0] if existing_a else (
                     existing_b[0] if existing_b else None
                 )
+                if target_bridge is not None:
+                    target_kind = await self._get_bridge_kind(target_bridge)
+                    if target_kind is not None and target_kind != kind_a:
+                        skipped += 1
+                        continue
 
                 room_a_added = False
                 if not target_bridge:
@@ -951,35 +1239,24 @@ class Bridge:
                     )
                     room_a_added = True
 
-                if not existing_a:
-                    current = await self.database.get_room_id(target_bridge, conn_a)
-                    if current is not None and current != room_a:
-                        skipped += 1
-                        continue
-                if not existing_b:
-                    current = await self.database.get_room_id(target_bridge, conn_b)
-                    if current is not None and current != room_b:
-                        skipped += 1
-                        continue
-
                 if not existing_a and not room_a_added:
                     await self.database.add_room_to_bridge(target_bridge, conn_a, room_a)
                 if not existing_b:
                     await self.database.add_room_to_bridge(target_bridge, conn_b, room_b)
+                self._bridge_kinds[target_bridge] = kind_a
                 created += 1
 
         result = f"Linked {created} channel pair(s)."
         if skipped:
-            result += (
-                f" Skipped {skipped} pair(s): the target bridge already has"
-                " a different room for that connection."
-            )
+            result += f" Skipped {skipped} pair(s)."
         return result
 
     async def _on_command(self, event: CommandRequest):
         cmd = event.command
         conn_id = event.connection_id
         room_id = event.room_id
+        room_kind = event.room_kind
+        self._room_kinds[(conn_id, room_id)] = room_kind
         result = ""
 
         if cmd == "ping":
@@ -998,35 +1275,39 @@ class Bridge:
             if not bridges:
                 result = "This channel is not in any bridge."
             else:
-                all_connections: dict[str, str] = {}
+                all_conn_ids: set[str] = set()
                 for bridge_id in bridges:
-                    connections = await self.database.get_bridge_connections(bridge_id)
-                    for cid, rid in connections.items():
-                        all_connections[cid] = rid
-                labels = await self._room_labels(list(all_connections.keys()))
+                    rooms = await self.database.get_bridge_rooms(bridge_id)
+                    for cid, _rid in rooms:
+                        all_conn_ids.add(cid)
+                labels = await self._room_labels(sorted(all_conn_ids))
 
                 lines = []
                 for bridge_id in bridges:
-                    connections = await self.database.get_bridge_connections(bridge_id)
+                    rooms = await self.database.get_bridge_rooms(bridge_id)
                     members = "\n".join(
                         f"  - {self._fmt_room(cid, rid, labels)}"
-                        for cid, rid in connections.items()
+                        for cid, rid in rooms
                     )
                     lines.append(f"**{bridge_id}**:\n{members}")
                 result = "\n".join(lines)
 
         elif cmd == "create":
-            existing = await self.database.get_matching_bridges(conn_id, room_id)
-            if existing:
-                result = f"This channel is already in bridge `{existing[0]}`"
+            if self._is_spacebar(conn_id) and room_kind == "voice":
+                result = "Voice channels cannot be bridged on Spacebar."
             else:
-                bridge_id = str(uuid.uuid4())[:8]
-                await self.database.create_bridge(bridge_id, conn_id, room_id)
-                logger.info(f"[{conn_id}] Bridge created: {bridge_id}")
-                result = (
-                    f"Bridge `{bridge_id}` created!\n"
-                    f"Use `{self.prefix}add` to generate a code, then `{self.prefix}join <code>` on the other channel."
-                )
+                existing = await self.database.get_matching_bridges(conn_id, room_id)
+                if existing:
+                    result = f"This channel is already in bridge `{existing[0]}`"
+                else:
+                    bridge_id = str(uuid.uuid4())[:8]
+                    await self.database.create_bridge(bridge_id, conn_id, room_id)
+                    self._bridge_kinds[bridge_id] = room_kind
+                    logger.info(f"[{conn_id}] Bridge created: {bridge_id}")
+                    result = (
+                        f"Bridge `{bridge_id}` created!\n"
+                        f"Use `{self.prefix}add` to generate a code, then `{self.prefix}join <code>` on the other channel."
+                    )
 
         elif cmd == "add":
             bridges = await self.database.get_matching_bridges(conn_id, room_id)
@@ -1041,12 +1322,17 @@ class Bridge:
                 await self.database.add_temporary_code(
                     code, bridges[0], conn_id, room_id, now + CODE_EXPIRY_SECONDS
                 )
+                bridge_kind = await self._get_bridge_kind(bridges[0])
+                if bridge_kind is not None:
+                    self._code_kinds[code] = bridge_kind
                 logger.info(f"[{conn_id}] Temporary code: {code} for bridge {bridges[0]}")
                 result = code
 
         elif cmd == "join":
             if not event.args:
                 result = f"Usage: `{self.prefix}join <code>`"
+            elif self._is_spacebar(conn_id) and room_kind == "voice":
+                result = "Voice channels cannot be bridged on Spacebar."
             else:
                 code = event.args[0]
                 code_data = await self.database.get_temporary_code(code)
@@ -1054,6 +1340,7 @@ class Bridge:
                     result = "Invalid or expired code."
                 elif time.time() > code_data["expires_at"]:
                     await self.database.remove_temporary_code(code)
+                    self._code_kinds.pop(code, None)
                     result = f"Code expired. Request a new one with `{self.prefix}add` on the already bridged channel."
                 else:
                     bridge_id = code_data["bridge_id"]
@@ -1061,11 +1348,24 @@ class Bridge:
                     if existing:
                         result = f"This channel is already in bridge `{existing[0]}`"
                     else:
-                        await self.database.join_bridge(
-                            bridge_id, code, conn_id, room_id
+                        source_kind = (
+                            self._code_kinds.get(code)
+                            or await self._get_bridge_kind(bridge_id)
+                            or "text"
                         )
-                        logger.info(f"[{conn_id}] Joined bridge {bridge_id}")
-                        result = f"Joined bridge `{bridge_id}`!"
+                        if room_kind != source_kind:
+                            result = (
+                                f"Cannot link a {room_kind} channel "
+                                f"with a {source_kind} channel."
+                            )
+                        else:
+                            await self.database.join_bridge(
+                                bridge_id, code, conn_id, room_id
+                            )
+                            self._code_kinds.pop(code, None)
+                            self._bridge_kinds[bridge_id] = source_kind
+                            logger.info(f"[{conn_id}] Joined bridge {bridge_id}")
+                            result = f"Joined bridge `{bridge_id}`!"
 
         elif cmd == "leave":
             bridges = await self.database.get_matching_bridges(conn_id, room_id)
@@ -1077,8 +1377,13 @@ class Bridge:
                     bridge_id, conn_id, room_id
                 )
                 if deleted:
+                    self._leave_voice_session(bridge_id)
+                    self._bridge_kinds.pop(bridge_id, None)
                     logger.info(f"[{conn_id}] Bridge deleted: {bridge_id}")
                 else:
+                    self._remove_connection_from_voice_session(
+                        bridge_id, conn_id, room_id
+                    )
                     logger.info(f"[{conn_id}] Left bridge {bridge_id}")
                 result = f"Left bridge `{bridge_id}`."
 
@@ -1109,6 +1414,37 @@ class Bridge:
                     result = "Autolink cancelled."
                 else:
                     result = "No pending autolink to cancel."
+
+        elif cmd == "vjoin":
+            if self._is_spacebar(conn_id):
+                result = "Voice bridging is not supported on Spacebar."
+            elif room_kind != "voice":
+                result = "This command can only be used for a voice channel."
+            else:
+                bridges = await self.database.get_matching_bridges(conn_id, room_id)
+                if not bridges:
+                    result = "This voice channel is not in any bridge."
+                else:
+                    bridge_id = bridges[0]
+                    rooms = await self.database.get_bridge_rooms(bridge_id)
+                    session = await self._ensure_voice_session(
+                        bridge_id, rooms, manual=True
+                    )
+                    if session and session.joined:
+                        guild_count = await self._count_session_guilds(session.joined)
+                        noun = "guild" if guild_count == 1 else "guilds"
+                        result = f"Joining voice bridge between {guild_count} {noun}."
+                    else:
+                        result = "No voice-capable connections available in this bridge."
+
+        elif cmd == "vleave":
+            bridges = await self.database.get_matching_bridges(conn_id, room_id)
+            if not bridges or bridges[0] not in self._voice_sessions:
+                result = "Not currently in a bridged voice session for this channel."
+            else:
+                bridge_id = bridges[0]
+                self._leave_voice_session(bridge_id)
+                result = f"Left voice bridge `{bridge_id}`."
 
         queue = self._from_queue(conn_id)
         if queue and result:

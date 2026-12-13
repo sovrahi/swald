@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS bridge_rooms (
     bridge_id TEXT NOT NULL,
     connection_id TEXT NOT NULL,
     room_id TEXT NOT NULL,
-    PRIMARY KEY (bridge_id, connection_id),
+    PRIMARY KEY (bridge_id, connection_id, room_id),
     FOREIGN KEY (bridge_id) REFERENCES bridges(id) ON DELETE CASCADE
 );
 
@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS message_links (
     bridge_id TEXT NOT NULL,
     linked_connection_id TEXT NOT NULL,
     linked_message_id TEXT NOT NULL,
-    PRIMARY KEY (connection_id, message_id, bridge_id, linked_connection_id)
+    PRIMARY KEY (connection_id, message_id, bridge_id, linked_connection_id, linked_message_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_message_links_source
@@ -37,7 +37,7 @@ CREATE TABLE IF NOT EXISTS thread_links (
     thread_id TEXT NOT NULL,
     linked_connection_id TEXT NOT NULL,
     linked_thread_id TEXT NOT NULL,
-    PRIMARY KEY (connection_id, thread_id, linked_connection_id)
+    PRIMARY KEY (connection_id, thread_id, linked_connection_id, linked_thread_id)
 );
 
 CREATE INDEX IF NOT EXISTS idx_thread_links_source
@@ -74,7 +74,102 @@ class SQLiteBackend:
         self.db = await aiosqlite.connect(self.path, isolation_level=None)
         await self.db.execute("PRAGMA foreign_keys = ON")
         await self.db.executescript(SCHEMA)
+        await self._migrate()
         await self.db.commit()
+
+    async def _table_pk_columns(self, table: str) -> list[str]:
+        cursor = await self.db.execute(f"PRAGMA table_info({table})")
+        rows = await cursor.fetchall()
+        pks = [(row[5], row[1]) for row in rows if row[5] > 0]
+        pks.sort()
+        return [name for _, name in pks]
+
+    async def _migrate(self) -> None:
+        migrations = [
+            (
+                "bridge_rooms",
+                ["bridge_id", "connection_id", "room_id"],
+                (
+                    "CREATE TABLE bridge_rooms_new ("
+                    "bridge_id TEXT NOT NULL, "
+                    "connection_id TEXT NOT NULL, "
+                    "room_id TEXT NOT NULL, "
+                    "PRIMARY KEY (bridge_id, connection_id, room_id), "
+                    "FOREIGN KEY (bridge_id) REFERENCES bridges(id) ON DELETE CASCADE)"
+                ),
+                "bridge_id, connection_id, room_id",
+                None,
+            ),
+            (
+                "message_links",
+                [
+                    "connection_id",
+                    "message_id",
+                    "bridge_id",
+                    "linked_connection_id",
+                    "linked_message_id",
+                ],
+                (
+                    "CREATE TABLE message_links_new ("
+                    "connection_id TEXT NOT NULL, "
+                    "message_id TEXT NOT NULL, "
+                    "bridge_id TEXT NOT NULL, "
+                    "linked_connection_id TEXT NOT NULL, "
+                    "linked_message_id TEXT NOT NULL, "
+                    "PRIMARY KEY (connection_id, message_id, bridge_id, linked_connection_id, linked_message_id))"
+                ),
+                "connection_id, message_id, bridge_id, linked_connection_id, linked_message_id",
+                (
+                    "CREATE INDEX IF NOT EXISTS idx_message_links_source "
+                    "ON message_links(connection_id, message_id)"
+                ),
+            ),
+            (
+                "thread_links",
+                [
+                    "connection_id",
+                    "thread_id",
+                    "linked_connection_id",
+                    "linked_thread_id",
+                ],
+                (
+                    "CREATE TABLE thread_links_new ("
+                    "bridge_id TEXT NOT NULL, "
+                    "connection_id TEXT NOT NULL, "
+                    "thread_id TEXT NOT NULL, "
+                    "linked_connection_id TEXT NOT NULL, "
+                    "linked_thread_id TEXT NOT NULL, "
+                    "PRIMARY KEY (connection_id, thread_id, linked_connection_id, linked_thread_id))"
+                ),
+                "bridge_id, connection_id, thread_id, linked_connection_id, linked_thread_id",
+                (
+                    "CREATE INDEX IF NOT EXISTS idx_thread_links_source "
+                    "ON thread_links(connection_id, thread_id)"
+                ),
+            ),
+        ]
+        for table, expected_pk, create_sql, cols, index_sql in migrations:
+            current_pk = await self._table_pk_columns(table)
+            if current_pk == expected_pk:
+                continue
+            logger.info("Migrating SQLite table %s primary key to %s", table, expected_pk)
+            await self.db.execute("PRAGMA foreign_keys = OFF")
+            await self.db.execute("BEGIN IMMEDIATE")
+            try:
+                await self.db.execute(create_sql)
+                await self.db.execute(
+                    f"INSERT OR IGNORE INTO {table}_new ({cols}) SELECT {cols} FROM {table}"
+                )
+                await self.db.execute(f"DROP TABLE {table}")
+                await self.db.execute(f"ALTER TABLE {table}_new RENAME TO {table}")
+                if index_sql:
+                    await self.db.execute(index_sql)
+                await self.db.execute("COMMIT")
+            except BaseException:
+                await self.db.execute("ROLLBACK")
+                raise
+            finally:
+                await self.db.execute("PRAGMA foreign_keys = ON")
 
     async def close(self):
         await self.db.close()
@@ -173,6 +268,7 @@ class PostgresBackend:
                     stmt = statement.strip()
                     if stmt:
                         await self.db.execute(stmt)
+                await self._migrate()
                 logger.info("PostgreSQL connected (pool)")
                 return
             except Exception as e:
@@ -183,6 +279,50 @@ class PostgresBackend:
                     import asyncio
                     await asyncio.sleep(self._retry_delay * (attempt + 1))
         raise RuntimeError("Failed to connect to PostgreSQL after all retries")
+
+    async def _migrate(self) -> None:
+        migrations = [
+            ("bridge_rooms", ["bridge_id", "connection_id", "room_id"]),
+            (
+                "message_links",
+                [
+                    "connection_id",
+                    "message_id",
+                    "bridge_id",
+                    "linked_connection_id",
+                    "linked_message_id",
+                ],
+            ),
+            (
+                "thread_links",
+                [
+                    "connection_id",
+                    "thread_id",
+                    "linked_connection_id",
+                    "linked_thread_id",
+                ],
+            ),
+        ]
+        for table, expected_pk in migrations:
+            rows = await self.db.fetch(
+                "SELECT a.attname "
+                "FROM pg_index i "
+                "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = ANY(i.indkey) "
+                "WHERE i.indrelid = $1::regclass AND i.indisprimary "
+                "ORDER BY array_position(i.indkey, a.attnum)",
+                table,
+            )
+            current_pk = [row[0] for row in rows]
+            if current_pk == expected_pk:
+                continue
+            logger.info("Migrating PostgreSQL table %s primary key to %s", table, expected_pk)
+            cols = ", ".join(expected_pk)
+            await self.db.execute(
+                f"ALTER TABLE {table} DROP CONSTRAINT IF EXISTS {table}_pkey"
+            )
+            await self.db.execute(
+                f"ALTER TABLE {table} ADD PRIMARY KEY ({cols})"
+            )
 
     async def _reconnect(self):
         logger.warning("Attempting PostgreSQL reconnection...")
@@ -322,13 +462,25 @@ class Database:
         )
         return row[0] if row else None
 
-    async def get_bridge_connections(self, bridge_id: str) -> dict[str, str]:
+    async def get_room_ids(self, bridge_id: str, connection_id: str) -> list[str]:
+        rows = await self.backend.fetchall(
+            "SELECT room_id FROM bridge_rooms "
+            "WHERE bridge_id = $1 AND connection_id = $2",
+            (bridge_id, connection_id),
+        )
+        return [row[0] for row in rows]
+
+    async def get_bridge_rooms(self, bridge_id: str) -> list[tuple[str, str]]:
         rows = await self.backend.fetchall(
             "SELECT connection_id, room_id FROM bridge_rooms "
             "WHERE bridge_id = $1",
             (bridge_id,),
         )
-        return {row[0]: row[1] for row in rows}
+        return [(row[0], row[1]) for row in rows]
+
+    async def get_bridge_connections(self, bridge_id: str) -> dict[str, str]:
+        rows = await self.get_bridge_rooms(bridge_id)
+        return {cid: rid for cid, rid in rows}
 
     async def has_been_traversed(
         self, connection_id: str, message_id: str, bridge_id: str
@@ -564,11 +716,12 @@ class Database:
     async def add_room_to_bridge(
         self, bridge_id: str, connection_id: str, room_id: str
     ):
-        await self.backend.execute(
-            "INSERT INTO bridge_rooms (bridge_id, connection_id, room_id) "
-            "VALUES ($1, $2, $3)",
+        sql = self.backend.insert_ignore(
+            "bridge_rooms",
+            ["bridge_id", "connection_id", "room_id"],
             (bridge_id, connection_id, room_id),
         )
+        await self.backend.execute(sql, (bridge_id, connection_id, room_id))
 
     async def create_bridge_with_room(
         self, bridge_id: str, connection_id: str, room_id: str
@@ -587,8 +740,8 @@ class Database:
                 "WHERE bridge_id = $1 AND connection_id = $2 AND room_id = $3",
                 (bridge_id, connection_id, room_id),
             )
-            connections = await self.get_bridge_connections(bridge_id)
-            if not connections:
+            rooms = await self.get_bridge_rooms(bridge_id)
+            if not rooms:
                 await self.backend.execute(
                     "DELETE FROM bridges WHERE id = $1", (bridge_id,)
                 )

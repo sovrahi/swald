@@ -251,9 +251,17 @@ def _make_dispatch(original):
             return
 
         if event_name == "GUILD_CREATE":
+            guild_id = int(data["id"])
+            guild_states = self._voice_states.setdefault(guild_id, {})
+            for vs_data in data.get("voice_states", []):
+                vs = fluxer.VoiceState.from_data(vs_data, self._http)
+                if vs.guild_id is None:
+                    vs.guild_id = guild_id
+                if vs.channel_id is not None:
+                    guild_states[vs.user_id] = vs
             # Let the original handler cache the guild and its channels first, then cache the threads shipped with the guild payload
             await original(self, event_name, data)
-            guild = self._guilds.get(int(data["id"]))
+            guild = self._guilds.get(guild_id)
             for thread_data in data.get("threads", []):
                 channel = Channel.from_data(thread_data, self._http)
                 channel._guild = guild
@@ -263,6 +271,11 @@ def _make_dispatch(original):
         await original(self, event_name, data)
 
     return dispatch
+
+
+def _voice_client_room(self):
+    """Expose the LiveKit Room on Fluxer's VoiceClient."""
+    return self._room
 
 
 def apply():
@@ -282,3 +295,11 @@ def apply():
     fluxer.Webhook.edit_message = webhook_edit_message
 
     fluxer.Client._dispatch = _make_dispatch(fluxer.Client._dispatch)
+
+    try:
+        from fluxer.voice import VoiceClient as FluxerVoiceClient
+    except ImportError:
+        pass
+    else:
+        if not hasattr(FluxerVoiceClient, "room"):
+            FluxerVoiceClient.room = property(_voice_client_room)

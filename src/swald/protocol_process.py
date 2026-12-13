@@ -2,11 +2,13 @@ import asyncio
 import itertools
 import logging
 import multiprocessing
+import os
 import queue
 import threading
 from typing import Any
 
 from swald.ipc import (
+    ChannelKind,
     ChannelsList,
     CommandRequest,
     CommandResponse,
@@ -19,6 +21,9 @@ from swald.ipc import (
     SendMessage,
     SendMessageResult,
     SendTyping,
+    VoiceAudioFrame,
+    VoiceJoin,
+    VoiceLeave,
 )
 
 logger = logging.getLogger(__name__)
@@ -38,6 +43,15 @@ class _ConnectionFilter(logging.Filter):
         return True
 
 
+class _LiveKitNoiseFilter(logging.Filter):
+    """Suppress benign libwebrtc SDP/ICE warnings unless LIVEKIT_RTC_DEBUG is enabled."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if os.environ.get("LIVEKIT_RTC_DEBUG", "").strip().lower() in ("1", "true"):
+            return True
+        return not record.getMessage().startswith("libwebrtc:")
+
+
 async def send_command(
     to_bridge: multiprocessing.Queue,
     command: str,
@@ -45,6 +59,7 @@ async def send_command(
     room_id: str,
     args: list[str] | None = None,
     timeout: float = 5.0,
+    room_kind: ChannelKind = "text",
 ) -> str:
     request_id = next(_request_counter)
     loop = asyncio.get_event_loop()
@@ -57,6 +72,7 @@ async def send_command(
         connection_id=connection_id,
         room_id=room_id,
         args=args or [],
+        room_kind=room_kind,
     ))
 
     try:
@@ -99,10 +115,13 @@ async def _run_protocol(
     protocol_kwargs: dict[str, Any],
 ) -> None:
     log_filter = _ConnectionFilter(connection_id)
+    livekit_filter = _LiveKitNoiseFilter()
 
     root_logger = logging.getLogger()
     for handler in root_logger.handlers:
         handler.addFilter(log_filter)
+    livekit_logger = logging.getLogger("livekit")
+    livekit_logger.addFilter(livekit_filter)
 
     protocol = protocol_class(
         token,
@@ -138,6 +157,7 @@ async def _run_protocol(
         logger.exception("Protocol crashed")
     finally:
         listen_task.cancel()
+        livekit_logger.removeFilter(livekit_filter)
         for handler in root_logger.handlers:
             handler.removeFilter(log_filter)
 
@@ -213,6 +233,44 @@ async def _listen_bridge(
                     connection_id=connection_id,
                     channels=channels,
                 ))
+
+            elif isinstance(item, VoiceJoin):
+                joiner = getattr(protocol, "join_voice", None)
+                if joiner is not None and getattr(protocol, "supports_voice", True):
+                    try:
+                        await joiner(item.room_id)
+                    except NotImplementedError:
+                        logger.warning(
+                            f"[{connection_id}] join_voice not implemented yet"
+                        )
+                else:
+                    logger.warning(
+                        f"[{connection_id}] Protocol has no voice support"
+                    )
+
+            elif isinstance(item, VoiceLeave):
+                leaver = getattr(protocol, "leave_voice", None)
+                if leaver is not None and getattr(protocol, "supports_voice", True):
+                    try:
+                        await leaver(item.room_id)
+                    except NotImplementedError:
+                        logger.warning(
+                            f"[{connection_id}] leave_voice not implemented yet"
+                        )
+                else:
+                    logger.warning(
+                        f"[{connection_id}] Protocol has no voice support"
+                    )
+
+            elif isinstance(item, VoiceAudioFrame):
+                sender = getattr(protocol, "send_pcm", None)
+                if sender is not None and getattr(protocol, "supports_voice", True):
+                    try:
+                        await sender(item.room_id, item.pcm)
+                    except NotImplementedError:
+                        logger.debug(
+                            f"[{connection_id}] send_pcm not implemented yet"
+                        )
 
             elif isinstance(item, CommandResponse):
                 future = pending.get(item.request_id)

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from multiprocessing import Queue
@@ -5,10 +6,13 @@ from typing import Any
 
 import aiohttp
 import stoat
+from livekit import rtc
+from stoat import routes as stoat_routes
 
 from swald.ipc import (
     AttachmentPayload,
     ChannelInfo,
+    ChannelKind,
     MessageDeleted,
     MessageEdited,
     MessagePayload,
@@ -19,13 +23,54 @@ from swald.ipc import (
     WebhookMessageReceived,
 )
 from swald.protocols.commands import CommandHandler
+from swald.protocols.livekit_voice import LiveKitVoiceConnection
+from swald.protocols.voice import VoiceAdapter
 from swald.recent import RecentIds
 
 logger = logging.getLogger(__name__)
 
 
-class StoatProtocol(CommandHandler):
+def _is_voice_channel(channel: Any) -> bool:
+    if isinstance(channel, stoat.VoiceChannel):
+        return True
+    return (
+        isinstance(channel, stoat.TextChannel)
+        and getattr(channel, "voice", None) is not None
+    )
+
+
+async def discover_livekit_node(http_client: Any) -> str:
+    """Discover a LiveKit node name"""
+    if hasattr(http_client, "request"):
+        try:
+            payload = await http_client.request(
+                stoat_routes.ROOT.compile(), token=None
+            )
+            if isinstance(payload, dict):
+                features = payload.get("features") or {}
+                livekit_feat = features.get("livekit") or features.get("voice") or {}
+                nodes = livekit_feat.get("nodes") or []
+                if nodes and isinstance(nodes[0], dict) and nodes[0].get("name"):
+                    return str(nodes[0]["name"])
+        except (stoat.HTTPException, OSError, KeyError, TypeError, ValueError):
+            logger.debug("Raw Stoat root query failed, trying query_node", exc_info=True)
+
+    if hasattr(http_client, "query_node"):
+        try:
+            instance = await http_client.query_node()
+            voice_feat = getattr(instance.features, "voice", None)
+            nodes = getattr(voice_feat, "nodes", None) or []
+            if nodes:
+                return str(nodes[0].name)
+        except (stoat.HTTPException, OSError, KeyError, TypeError, AttributeError):
+            logger.debug("Stoat query_node failed, falling back to 'worldwide'", exc_info=True)
+
+    return "worldwide"
+
+
+class StoatProtocol(CommandHandler, VoiceAdapter):
     PLATFORM_MAX_ATTACHMENT = None
+    supports_voice = True
 
     def __init__(self, token: str, connection_id: str, to_bridge: Queue,
                  command_prefix: str = "!bridge ", max_attachment_bridge: int = 100 * 1024 * 1024):
@@ -37,23 +82,43 @@ class StoatProtocol(CommandHandler):
 
         self.bot = stoat.Client(token=token)
         self._sent_message_ids = RecentIds()
+        self._ready_event = asyncio.Event()
+        self._voice_links: dict[str, LiveKitVoiceConnection] = {}
+        self._default_voice_node: str | None = None
+        self._known_bot_ids: set[str] = set()
+        self._perm_warns: dict[tuple[str, str], float] = {}
 
         self.bot.on(stoat.MessageCreateEvent)(self._on_message_create)
         self.bot.on(stoat.MessageUpdateEvent)(self._on_message_update)
         self.bot.on(stoat.MessageDeleteEvent)(self._on_message_delete)
         self.bot.on(stoat.ChannelStartTypingEvent)(self._on_typing_start)
+        self.bot.on(stoat.VoiceChannelJoinEvent)(self._on_voice_join)
+        self.bot.on(stoat.VoiceChannelLeaveEvent)(self._on_voice_leave)
+        self.bot.on(stoat.VoiceChannelMoveEvent)(self._on_voice_move)
         self.bot.on(stoat.ReadyEvent)(self._on_ready)
 
     async def _on_ready(self, event: stoat.ReadyEvent):
+        if self.bot.user is not None:
+            self._known_bot_ids.add(str(self.bot.user.id))
+        self._ready_event.set()
         logger.info("Connected to Stoat")
         logger.info(
             "Go to the Stoat interface to get the bot invite link"
         )
+        containers = getattr(event, "voice_states", None) or list(
+            self.bot.voice_states.values()
+        )
+        for container in containers:
+            humans = self._count_humans_in_channel(
+                str(container.channel_id), container
+            )
+            if humans > 0:
+                self.emit_voice_state(str(container.channel_id), human_count=humans)
 
     async def list_channels(self) -> list[ChannelInfo]:
         channels = []
         for channel in self.bot.channels.values():
-            if isinstance(channel, stoat.TextChannel):
+            if isinstance(channel, (stoat.TextChannel, stoat.VoiceChannel)):
                 category = None
                 try:
                     cat = channel.category
@@ -72,8 +137,293 @@ class StoatProtocol(CommandHandler):
                     name=channel.name,
                     category=category,
                     guild=guild,
+                    kind="voice" if _is_voice_channel(channel) else "text",
                 ))
         return channels
+
+    def _channel_kind(self, room_id: str) -> ChannelKind:
+        channel = self.bot.channels.get(room_id)
+        if _is_voice_channel(channel):
+            return "voice"
+        return "text"
+
+    def _channel_exists(self, room_id: str) -> bool:
+        return room_id in self.bot.channels
+
+    def _author_voice_channel_id(self, message) -> str | None:
+        author = getattr(message, "author", None)
+        if author is None:
+            return None
+        author_id = str(author.id)
+        for channel_id, container in self.bot.voice_states.items():
+            if author_id in container.participants:
+                return str(channel_id)
+        return None
+
+    def _is_bot_user(self, user_id: str) -> bool:
+        if self.bot.user is not None and str(self.bot.user.id) == user_id:
+            return True
+        if user_id in self._known_bot_ids:
+            return True
+        user = self.bot.get_user(user_id)
+        if user is not None and user.bot:
+            self._known_bot_ids.add(user_id)
+            return True
+        return False
+
+    def _count_humans_in_channel(
+        self,
+        channel_id: str,
+        container=None,
+        *,
+        exclude_user_id: str | None = None,
+        include_user_id: str | None = None,
+    ) -> int:
+        if container is None:
+            container = self.bot.voice_states.get(channel_id)
+        participants: set[str] = (
+            {str(uid) for uid in container.participants}
+            if container is not None
+            else set()
+        )
+        if exclude_user_id is not None:
+            participants.discard(exclude_user_id)
+        if include_user_id is not None:
+            participants.add(include_user_id)
+        return sum(1 for uid in participants if not self._is_bot_user(uid))
+
+    async def _on_voice_join(self, event: stoat.VoiceChannelJoinEvent) -> None:
+        uid = str(event.state.user_id)
+        if self._is_bot_user(uid):
+            return
+        channel_id = str(event.channel_id)
+        humans = self._count_humans_in_channel(
+            channel_id, include_user_id=uid
+        )
+        self.emit_voice_state(
+            channel_id,
+            human_count=humans,
+            user_id=uid,
+            joined=True,
+        )
+
+    async def _on_voice_leave(self, event: stoat.VoiceChannelLeaveEvent) -> None:
+        uid = str(event.user_id)
+        channel_id = str(event.channel_id)
+        if self.bot.user is not None and uid == str(self.bot.user.id):
+            link = self._voice_links.pop(channel_id, None)
+            if link is not None:
+                await link.stop()
+            return
+        if self._is_bot_user(uid):
+            return
+        # stoat-py dispatches handlers before event.process() removes the user
+        humans = self._count_humans_in_channel(
+            channel_id, event.container, exclude_user_id=uid
+        )
+        self.emit_voice_state(
+            channel_id,
+            human_count=humans,
+            user_id=uid,
+            joined=False,
+        )
+
+    async def _on_voice_move(self, event: stoat.VoiceChannelMoveEvent) -> None:
+        uid = str(event.user_id)
+        if self._is_bot_user(uid):
+            return
+        from_id = str(event.from_)
+        to_id = str(event.to)
+        self.emit_voice_state(
+            from_id,
+            human_count=self._count_humans_in_channel(
+                from_id, event.old_container, exclude_user_id=uid
+            ),
+            user_id=uid,
+            joined=False,
+        )
+        self.emit_voice_state(
+            to_id,
+            human_count=self._count_humans_in_channel(
+                to_id, event.new_container, include_user_id=uid
+            ),
+            user_id=uid,
+            joined=True,
+        )
+
+    async def _discover_voice_node(self) -> str:
+        if self._default_voice_node:
+            return self._default_voice_node
+        self._default_voice_node = await discover_livekit_node(self.bot.http)
+        return self._default_voice_node
+
+    async def _request_join_call(
+        self, room_id: str, node: str | None = None
+    ) -> tuple[str, str]:
+        # Always pass explicit node/force_disconnect (not UNDEFINED) so stoat-py sends a JSON body
+        try:
+            return await self.bot.http.join_call(
+                room_id, node=node, force_disconnect=False
+            )
+        except stoat.HTTPException as exc:
+            if exc.type == "UnknownNode":
+                discovered = await self._discover_voice_node()
+                try:
+                    return await self.bot.http.join_call(
+                        room_id, node=discovered, force_disconnect=False
+                    )
+                except stoat.HTTPException as exc2:
+                    if exc2.type in ("AlreadyConnected", "NotConnected"):
+                        return await self.bot.http.join_call(
+                            room_id, node=discovered, force_disconnect=True
+                        )
+                    raise
+            if exc.type in ("AlreadyConnected", "NotConnected"):
+                return await self.bot.http.join_call(
+                    room_id, node=node, force_disconnect=True
+                )
+            raise
+
+    async def _warn_perm(
+        self,
+        channel: Any,
+        perm_name: str,
+        action_desc: str,
+        exc: Exception | None = None,
+    ) -> None:
+        """Notify the Stoat channel about a missing permission."""
+        if not self._should_warn_perm(str(channel.id), perm_name):
+            return
+        detail = f": {exc}" if exc is not None else ""
+        logger.warning(
+            f"[{self.connection_id}] Missing {perm_name} in channel "
+            f"{channel.id}{detail}"
+        )
+        direct_msg = (
+            f"!! **swald** cannot {action_desc} here: "
+            f"I need the **{perm_name}** permission in this channel. "
+            "Ask a server admin to grant it."
+        )
+        try:
+            await channel.send(direct_msg)
+            return
+        except (stoat.HTTPException, AttributeError):
+            pass
+
+        server = None
+        try:
+            server = getattr(channel, "server", None)
+        except stoat.NoData:
+            server = None
+        if server is None:
+            return
+        fallback_msg = (
+            f"!! **swald** cannot {action_desc} in <#{channel.id}>: "
+            f"I need the **{perm_name}** permission there. "
+            "Ask a server admin to grant it."
+        )
+        for ch in getattr(server, "channels", []):
+            if str(ch.id) == str(channel.id):
+                continue
+            if isinstance(ch, stoat.TextChannel) and not _is_voice_channel(ch):
+                try:
+                    await ch.send(fallback_msg)
+                    return
+                except stoat.HTTPException:
+                    continue
+
+    async def join_voice(self, room_id: str) -> None:
+        if not self._ready_event.is_set() and getattr(self.bot, "user", None) is None:
+            try:
+                await asyncio.wait_for(self._ready_event.wait(), timeout=15.0)
+            except TimeoutError:
+                pass
+
+        existing = self._voice_links.get(room_id)
+        if existing is not None and existing.room.isconnected():
+            return
+
+        channel = self.bot.channels.get(room_id)
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(room_id)
+            except (stoat.NotFound, stoat.Forbidden, stoat.HTTPException):
+                logger.warning(
+                    f"[{self.connection_id}] Cannot join voice: channel {room_id} not found"
+                )
+                return
+        if not _is_voice_channel(channel):
+            logger.warning(
+                f"[{self.connection_id}] Cannot join voice: channel {room_id} is not a voice channel"
+            )
+            return
+
+        # TODO: Check that
+        # Stoat allows one active voice call per account
+        for prev_id in list(self._voice_links):
+            if prev_id != room_id:
+                logger.warning(
+                    f"[{self.connection_id}] Stoat only supports one active voice call per account; "
+                    f"leaving {prev_id} before joining {room_id}"
+                )
+                await self.leave_voice(prev_id)
+
+        vs = self.bot.voice_states.get(room_id)
+        node = vs.node if (vs is not None and vs.node) else None
+        try:
+            token, url = await self._request_join_call(room_id, node=node)
+        except stoat.Forbidden as exc:
+            await self._warn_perm(
+                channel, "Connect / Speak", "join this voice channel", exc
+            )
+            return
+        except stoat.HTTPException as exc:
+            if exc.type == "MissingPermission":
+                await self._warn_perm(
+                    channel, "Connect / Speak", "join this voice channel", exc
+                )
+                return
+            raise
+        if not url:
+            logger.warning(
+                f"[{self.connection_id}] Stoat instance returned no LiveKit URL for {room_id}"
+            )
+            return
+
+        room = rtc.Room()
+        bot_id = str(self.bot.user.id) if self.bot.user is not None else None
+        link = LiveKitVoiceConnection(
+            room,
+            room_id,
+            self.on_pcm,
+            bot_identity=bot_id,
+        )
+        await link.connect_and_start(url, token)
+        self._voice_links[room_id] = link
+        self.emit_voice_state(
+            room_id, human_count=self._count_humans_in_channel(room_id)
+        )
+        logger.info(
+            f"[{self.connection_id}] Joined Stoat voice channel "
+            f"#{channel.name} ({room_id})"
+        )
+
+    async def leave_voice(self, room_id: str | None = None) -> None:
+        if room_id is None:
+            for rid in list(self._voice_links):
+                await self.leave_voice(rid)
+            return
+
+        link = self._voice_links.pop(room_id, None)
+        if link is None:
+            return
+        await link.stop()
+        logger.info(f"[{self.connection_id}] Left Stoat voice channel {room_id}")
+
+    async def send_pcm(self, room_id: str, pcm: bytes) -> None:
+        link = self._voice_links.get(room_id)
+        if link is not None:
+            await link.push_pcm(pcm)
 
     async def _check_admin(self, message) -> bool:
         try:
@@ -301,10 +651,26 @@ class StoatProtocol(CommandHandler):
                     attachments=attachments if attachments else None,
                     replies=replies,
                 )
-            except stoat.HTTPException as e:
-                logger.error(
-                    f"[{self.connection_id}] Failed to send to {room_id}: {e}"
+            except stoat.Forbidden as e:
+                await self._warn_perm(
+                    channel,
+                    "Send Messages",
+                    "relay messages from other platforms",
+                    e,
                 )
+                return None
+            except stoat.HTTPException as e:
+                if getattr(e, "type", None) == "MissingPermission":
+                    await self._warn_perm(
+                        channel,
+                        "Send Messages",
+                        "relay messages from other platforms",
+                        e,
+                    )
+                else:
+                    logger.error(
+                        f"[{self.connection_id}] Failed to send to {room_id}: {e}"
+                    )
                 return None
         if sent_message:
             self._sent_message_ids.add(str(sent_message.id))
