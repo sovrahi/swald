@@ -314,8 +314,25 @@ def _apply_voice_patches() -> None:
 
         await orig_recv_bin(self, msg)
 
+    orig_send_audio_packet = VoiceClient.send_audio_packet
+
+    def patched_send_audio_packet(
+        self, data: bytes, *, encode: bool = True
+    ) -> None:
+        try:
+            orig_send_audio_packet(self, data, encode=encode)
+        except (ValueError, RuntimeError) as exc:
+            if "Failed to encrypt" in str(exc) or "NotReady" in str(exc):
+                logger.debug(
+                    "Dropping outgoing Discord voice packet during DAVE transition: %s",
+                    exc,
+                )
+                return
+            raise
+
     ConnectionState.parse_voice_state_update = patched_parse_voice_state_update
     VoiceClient._remove_ssrc = patched_remove_ssrc
+    VoiceClient.send_audio_packet = patched_send_audio_packet
     VoiceConnectionState.execute_dave_transition = patched_execute_dave_transition
     VoiceWebSocket.received_message = patched_received_message
     VoiceWebSocket.received_binary_message = patched_received_binary_message

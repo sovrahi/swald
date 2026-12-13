@@ -44,12 +44,15 @@ class _ConnectionFilter(logging.Filter):
 
 
 class _LiveKitNoiseFilter(logging.Filter):
-    """Suppress benign libwebrtc SDP/ICE warnings unless LIVEKIT_RTC_DEBUG is enabled."""
+    """Suppress benign libwebrtc/LiveKit SFU compatibility noise unless LIVEKIT_RTC_DEBUG is enabled."""
 
     def filter(self, record: logging.LogRecord) -> bool:
         if os.environ.get("LIVEKIT_RTC_DEBUG", "").strip().lower() in ("1", "true"):
             return True
-        return not record.getMessage().startswith("libwebrtc:")
+        msg = record.getMessage()
+        if msg.startswith("libwebrtc:"):
+            return False
+        return "publisher data channel '_data_track' closed unexpectedly" not in msg
 
 
 async def send_command(

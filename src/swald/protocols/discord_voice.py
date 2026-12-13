@@ -205,6 +205,10 @@ class PCMQueueAudioSource(discord.AudioSource):
     def prebuffer_frames(self) -> int:
         return self._prebuffer_frames
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def read(self) -> bytes:
         should_pause = False
         with self._lock:
@@ -338,7 +342,9 @@ class DiscordAudioReceiver:
 
         # DAVE E2EE decryption happens BEFORE Opus decoding
         dave = state.dave_session
-        if dave is not None and dave.ready and state.dave_protocol_version > 0:
+        if dave is not None and state.dave_protocol_version > 0:
+            if not dave.ready:
+                return
             if uid is None:
                 if not self._logged_missing_uid:
                     self._logged_missing_uid = True
@@ -411,6 +417,7 @@ class DiscordVoiceConnection:
     ) -> None:
         self.vc = vc
         self.room_id = room_id
+        self._stopped = False
         self.source = PCMQueueAudioSource(on_idle=self._on_playback_idle)
         self.receiver = DiscordAudioReceiver(
             vc,
@@ -442,8 +449,10 @@ class DiscordVoiceConnection:
                 )
 
     def push_pcm(self, pcm_mono: bytes) -> None:
-        if not self.vc.is_connected():
+        if self._stopped or not self.vc.is_connected():
             return
+        if self.source.closed:
+            self.source = PCMQueueAudioSource(on_idle=self._on_playback_idle)
         queued = self.source.push_mono(pcm_mono)
         if self.vc.is_paused():
             if queued >= self.source.prebuffer_frames:
@@ -453,6 +462,7 @@ class DiscordVoiceConnection:
             self.vc.play(self.source)
 
     async def stop(self) -> None:
+        self._stopped = True
         self.receiver.stop()
         self.source.close()
         if self.vc.is_playing() or self.vc.is_paused():
