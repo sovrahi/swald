@@ -265,6 +265,8 @@ class DiscordAudioReceiver:
         self.dave_errors = 0
         self.opus_errors = 0
         self.frames_emitted = 0
+        self._logged_rx = False
+        self._logged_missing_uid = False
 
     def start(self) -> None:
         if self._active:
@@ -338,6 +340,14 @@ class DiscordAudioReceiver:
         dave = state.dave_session
         if dave is not None and dave.ready and state.dave_protocol_version > 0:
             if uid is None:
+                if not self._logged_missing_uid:
+                    self._logged_missing_uid = True
+                    logger.warning(
+                        "Dropping Discord voice packet for unmapped ssrc=%s in room=%s (ssrc_user_map=%s)",
+                        ssrc,
+                        self.room_id,
+                        state.ssrc_user_map,
+                    )
                 return
             try:
                 payload = dave.decrypt(uid, davey.MediaType.audio, payload)
@@ -345,12 +355,15 @@ class DiscordAudioReceiver:
             except (ValueError, RuntimeError) as exc:
                 if not dave.can_passthrough(uid):
                     self.dave_errors += 1
-                    logger.debug(
-                        "DAVE decrypt failed for uid=%s ssrc=%s: %s",
-                        uid,
-                        ssrc,
-                        exc,
-                    )
+                    if self.dave_errors == 1 or self.dave_errors % 100 == 0:
+                        logger.warning(
+                            "DAVE decrypt failed (#%d) for uid=%s ssrc=%s in room=%s: %s",
+                            self.dave_errors,
+                            uid,
+                            ssrc,
+                            self.room_id,
+                            exc,
+                        )
                     return
 
         try:
@@ -358,7 +371,14 @@ class DiscordAudioReceiver:
             pcm_stereo = decoder.decode(payload, fec=False)
         except (discord.opus.OpusError, ValueError) as exc:
             self.opus_errors += 1
-            logger.debug("Opus decode failed for ssrc=%s: %s", ssrc, exc)
+            if self.opus_errors == 1 or self.opus_errors % 100 == 0:
+                logger.warning(
+                    "Opus decode failed (#%d) for ssrc=%s in room=%s: %s",
+                    self.opus_errors,
+                    ssrc,
+                    self.room_id,
+                    exc,
+                )
             return
 
         if not pcm_stereo:
@@ -367,6 +387,14 @@ class DiscordAudioReceiver:
         pcm_mono = stereo_to_mono(pcm_stereo)
         speaker_id = str(uid) if uid is not None else f"ssrc:{ssrc}"
         self.frames_emitted += 1
+        if not self._logged_rx:
+            self._logged_rx = True
+            logger.info(
+                "First Discord PCM frame decoded in room=%s from speaker=%s (dave=%s)",
+                self.room_id,
+                speaker_id,
+                bool(dave and dave.ready and state.dave_protocol_version > 0),
+            )
         self.on_pcm(self.room_id, pcm_mono, speaker_id)
 
 
@@ -421,6 +449,7 @@ class DiscordVoiceConnection:
             if queued >= self.source.prebuffer_frames:
                 self.vc.resume()
         elif not self.vc.is_playing() and queued >= self.source.prebuffer_frames:
+            logger.info("Starting Discord voice playback in room=%s", self.room_id)
             self.vc.play(self.source)
 
     async def stop(self) -> None:

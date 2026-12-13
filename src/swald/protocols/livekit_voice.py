@@ -53,12 +53,15 @@ class LiveKitVoiceConnection:
         self.tracks_subscribed = 0
         self.frames_emitted = 0
         self.frames_sent = 0
+        self._logged_rx = False
+        self._logged_tx = False
 
     def _register_listeners(self) -> None:
         if self._listeners_registered:
             return
         self.room.on("track_subscribed", self._on_track_subscribed)
         self.room.on("track_unsubscribed", self._on_track_unsubscribed)
+        self.room.on("disconnected", self._on_room_disconnected)
         self._listeners_registered = True
 
     def _unregister_listeners(self) -> None:
@@ -68,7 +71,16 @@ class LiveKitVoiceConnection:
             self.room.off("track_subscribed", self._on_track_subscribed)
         with contextlib.suppress(Exception):
             self.room.off("track_unsubscribed", self._on_track_unsubscribed)
+        with contextlib.suppress(Exception):
+            self.room.off("disconnected", self._on_room_disconnected)
         self._listeners_registered = False
+
+    def _on_room_disconnected(self, reason: Any = None) -> None:
+        logger.warning(
+            "LiveKit room disconnected for room=%s (reason=%s)",
+            self.room_id,
+            reason,
+        )
 
     def _is_self_participant(self, participant: Any) -> bool:
         identity = getattr(participant, "identity", None)
@@ -97,6 +109,12 @@ class LiveKitVoiceConnection:
 
         speaker_id = str(getattr(participant, "identity", None) or sid)
         self.tracks_subscribed += 1
+        logger.info(
+            "Subscribed to LiveKit audio track sid=%s speaker=%s in room=%s",
+            sid,
+            speaker_id,
+            self.room_id,
+        )
         task = asyncio.create_task(
             self._consume_audio_track(track, sid, speaker_id),
             name=f"livekit-rx:{self.room_id}:{speaker_id}",
@@ -129,11 +147,19 @@ class LiveKitVoiceConnection:
                     continue
                 for frame in normalize_pcm_frames(pcm):
                     self.frames_emitted += 1
+                    if not self._logged_rx:
+                        self._logged_rx = True
+                        logger.info(
+                            "First LiveKit audio frame received in room=%s from speaker=%s (%dB)",
+                            self.room_id,
+                            speaker_id,
+                            len(frame),
+                        )
                     self.on_pcm(self.room_id, frame, speaker_id)
         except asyncio.CancelledError:
             raise
         except Exception:
-            logger.debug(
+            logger.warning(
                 "LiveKit audio stream ended with error for room=%s speaker=%s",
                 self.room_id,
                 speaker_id,
@@ -186,6 +212,11 @@ class LiveKitVoiceConnection:
             self._publication = await self.room.local_participant.publish_track(
                 self._local_track, options
             )
+            logger.info(
+                "Published LiveKit audio track in room=%s (sid=%s)",
+                self.room_id,
+                getattr(self._publication, "sid", None),
+            )
 
     async def push_pcm(self, pcm_mono: bytes) -> None:
         if not self._active or self._source is None:
@@ -203,6 +234,9 @@ class LiveKitVoiceConnection:
             )
             await self._source.capture_frame(frame)
             self.frames_sent += 1
+            if not self._logged_tx:
+                self._logged_tx = True
+                logger.info("First LiveKit audio frame pushed to room=%s", self.room_id)
 
     async def stop(self) -> None:
         self._active = False
