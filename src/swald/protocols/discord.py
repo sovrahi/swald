@@ -720,7 +720,7 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
                 reply_uid = resolve_discord_member_id(reply_author_name, channel)
                 if reply_uid:
                     spoiler_ping = f"||<@{reply_uid}>||"
-                    content = f"{content} {spoiler_ping}" if content else spoiler_ping
+                    content = f"{spoiler_ping}/ {content}" if content else spoiler_ping
                     if reply_uid not in resolved_user_ids:
                         resolved_user_ids.append(reply_uid)
             if channel.guild:
