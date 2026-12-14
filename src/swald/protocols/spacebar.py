@@ -22,6 +22,11 @@ from swald.ipc import (
     WebhookMessageReceived,
 )
 from swald.patches.spacebar import SpacebarEndpoints, apply_compat_patch
+from swald.mentions import (
+    extract_discord_mentions,
+    resolve_discord_target_mentions,
+    transform_outside_code,
+)
 from swald.protocols.commands import CommandHandler
 from swald.recent import RecentIds
 
@@ -29,6 +34,8 @@ logger = logging.getLogger(__name__)
 
 intents = discord.Intents.default()
 intents.message_content = True
+# TODO: Replace privileged members intent with guild.query_members + TTL cache
+intents.members = True
 
 
 class SpacebarProtocol(CommandHandler):
@@ -147,14 +154,21 @@ class SpacebarProtocol(CommandHandler):
 
     def message_parsing(self, content: str) -> str:
         if self.cdn:
-            content = re.sub(
-                r"<a?:(\w+):(\d+)>",
-                lambda match: (
-                    f"[{match.group(1)}]({self.cdn}/emojis/{match.group(2)}.webp?size=32)"
-                ),
+            content = transform_outside_code(
                 content,
+                lambda seg: re.sub(
+                    r"<a?:(\w+):(\d+)>",
+                    lambda match: (
+                        f"[{match.group(1)}]({self.cdn}/emojis/{match.group(2)}.webp?size=32)"
+                    ),
+                    seg,
+                ),
             )
         return content
+
+    def _extract_outgoing(self, content: str, message=None) -> tuple[str, dict[str, str]]:
+        content = self.message_parsing(content)
+        return extract_discord_mentions(content, message, self.bot)
 
     async def on_typing(self, channel, user, when):
         if user.id in self._webhook_user_ids | {self.bot.user.id}:
@@ -190,10 +204,12 @@ class SpacebarProtocol(CommandHandler):
             message = await channel.fetch_message(payload.message_id)
         except discord.NotFound:
             return
+        parsed_content, channel_mentions = self._extract_outgoing(message.content, message)
         self.to_bridge.put(MessageEdited(
             connection_id=self.connection_id,
             message_id=str(message.id),
-            content=self.message_parsing(message.content),
+            content=parsed_content,
+            channel_mentions=channel_mentions,
         ))
 
     async def edit_message(self, room_id, message_id, content):
@@ -211,9 +227,16 @@ class SpacebarProtocol(CommandHandler):
             if getattr(e, "code", None) == 50013 or getattr(e, "status", None) == 403:
                 await self._warn_webhook_perm(channel, e)
             raise
+        content, resolved_user_ids = resolve_discord_target_mentions(content, channel)
+        allowed_mentions = discord.AllowedMentions(
+            everyone=False,
+            roles=False,
+            users=[discord.Object(id=int(uid)) for uid in resolved_user_ids if uid.isdigit()],
+        )
         await webhook.edit_message(
             int(message_id), content=content,
             thread=thread if thread is not None else MISSING,
+            allowed_mentions=allowed_mentions,
         )
 
     async def on_raw_message_delete(self, payload):
@@ -262,6 +285,7 @@ class SpacebarProtocol(CommandHandler):
                 message_id=str(message.reference.message_id),
             )
 
+        parsed_content, channel_mentions = self._extract_outgoing(message.content, message)
         self.to_bridge.put(MessageReceived(
             connection_id=self.connection_id,
             message=MessagePayload(
@@ -272,7 +296,7 @@ class SpacebarProtocol(CommandHandler):
                     avatar_url=str(message.author.display_avatar.url),
                 ),
                 reference=reference,
-                content=self.message_parsing(message.content),
+                content=parsed_content,
                 attachments=[
                     AttachmentPayload(
                         id=str(a.id),
@@ -284,6 +308,7 @@ class SpacebarProtocol(CommandHandler):
                 ],
                 room_id=str(message.channel.id),
                 connection_id=self.connection_id,
+                channel_mentions=channel_mentions,
             ),
         ))
 
@@ -375,6 +400,13 @@ class SpacebarProtocol(CommandHandler):
         if not content or not content.strip():
             content = "."
 
+        content, resolved_user_ids = resolve_discord_target_mentions(content, channel)
+        allowed_mentions = discord.AllowedMentions(
+            everyone=False,
+            roles=False,
+            users=[discord.Object(id=int(uid)) for uid in resolved_user_ids if uid.isdigit()],
+        )
+
         message_reference = None
         if reply_to:
             message_reference = {
@@ -390,6 +422,7 @@ class SpacebarProtocol(CommandHandler):
             "avatar_url": message.user.avatar_url,
             "files": files if files else None,
             "message_reference": message_reference,
+            "allowed_mentions": allowed_mentions,
         }
         if thread is not None:
             send_kwargs["thread"] = thread

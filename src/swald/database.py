@@ -482,6 +482,21 @@ class Database:
         rows = await self.get_bridge_rooms(bridge_id)
         return {cid: rid for cid, rid in rows}
 
+    async def get_linked_room_id(
+        self,
+        source_connection_id: str,
+        source_room_id: str,
+        target_connection_id: str,
+    ) -> str | None:
+        row = await self.backend.fetchone(
+            "SELECT b.room_id FROM bridge_rooms a "
+            "JOIN bridge_rooms b ON a.bridge_id = b.bridge_id "
+            "WHERE a.connection_id = $1 AND a.room_id = $2 "
+            "AND b.connection_id = $3 LIMIT 1",
+            (source_connection_id, source_room_id, target_connection_id),
+        )
+        return row[0] if row else None
+
     async def has_been_traversed(
         self, connection_id: str, message_id: str, bridge_id: str
     ) -> bool:

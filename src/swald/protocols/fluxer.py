@@ -25,6 +25,11 @@ from swald.ipc import (
 )
 from swald.patches.fluxer import THREAD_TYPES
 from swald.patches.fluxer import Channel as FluxerChannel
+from swald.mentions import (
+    extract_discord_mentions,
+    resolve_discord_target_mentions,
+    transform_outside_code,
+)
 from swald.protocols.commands import CommandHandler
 from swald.protocols.livekit_voice import LiveKitVoiceConnection
 from swald.protocols.voice import VoiceAdapter
@@ -46,7 +51,11 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
         self.command_prefix = command_prefix
         self.max_attachment_bridge = min(max_attachment_bridge, self.PLATFORM_MAX_ATTACHMENT)
 
-        bot_kwargs = {"command_prefix": "!", "intents": fluxer.Intents.default() | fluxer.Intents.MESSAGE_CONTENT}
+        # TODO: Replace GUILD_MEMBERS intent with targeted member query + TTL cache
+        bot_kwargs = {
+            "command_prefix": "!",
+            "intents": fluxer.Intents.default() | fluxer.Intents.MESSAGE_CONTENT | fluxer.Intents.GUILD_MEMBERS,
+        }
         if url:
             bot_kwargs["api_url"] = url
         self.bot = fluxer.Bot(**bot_kwargs)
@@ -370,14 +379,20 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
             return False
 
     def message_parsing(self, content: str) -> str:
-        content = re.sub(
-            r"<a?:(\w+):(\d+)>",
-            lambda match: (
-                f"[{match.group(1)}](https://fluxerusercontent.com/emojis/{match.group(2)}.webp?size=32)"
-            ),
+        return transform_outside_code(
             content,
+            lambda seg: re.sub(
+                r"<a?:(\w+):(\d+)>",
+                lambda match: (
+                    f"[{match.group(1)}](https://fluxerusercontent.com/emojis/{match.group(2)}.webp?size=32)"
+                ),
+                seg,
+            ),
         )
-        return content
+
+    def _extract_outgoing(self, content: str, message=None) -> tuple[str, dict[str, str]]:
+        content = self.message_parsing(content)
+        return extract_discord_mentions(content, message, self.bot)
 
     async def on_typing_start(self, data):
         if int(data["user_id"]) in self._webhook_user_ids | {self.bot.user.id}:
@@ -398,10 +413,12 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
             return
         if message.author.bot or message.author.id in self._webhook_user_ids:
             return
+        parsed_content, channel_mentions = self._extract_outgoing(message.content, message)
         self.to_bridge.put(MessageEdited(
             connection_id=self.connection_id,
             message_id=str(message.id),
-            content=self.message_parsing(message.content),
+            content=parsed_content,
+            channel_mentions=channel_mentions,
         ))
 
     async def on_thread_create(self, channel, newly_created: bool = False):
@@ -512,12 +529,24 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
 
         return None
 
+    async def _resolve_target_channel(self, room_id: str):
+        channel = self.bot.get_channel(int(room_id)) if str(room_id).isdigit() else None
+        if channel is None:
+            try:
+                channel = await self.bot.fetch_channel(str(room_id))
+            except Exception:
+                return None
+        return channel
+
     async def edit_message(self, room_id, message_id, content):
         try:
             webhook, thread_id = await self._resolve_webhook(room_id)
         except fluxer.Forbidden as e:
             await self._warn_webhook_perm(room_id, e)
             raise
+        channel = await self._resolve_target_channel(room_id)
+        if channel is not None:
+            content, _ = resolve_discord_target_mentions(content, channel)
         await webhook.edit_message(
             int(message_id), content=content, thread_id=thread_id
         )
@@ -564,6 +593,7 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
                 message_id=str(message.referenced_message.id),
             )
 
+        parsed_content, channel_mentions = self._extract_outgoing(message.content, message)
         self.to_bridge.put(MessageReceived(
             connection_id=self.connection_id,
             message=MessagePayload(
@@ -574,7 +604,7 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
                     avatar_url=message.author.avatar_url,
                 ),
                 reference=reference,
-                content=self.message_parsing(message.content),
+                content=parsed_content,
                 attachments=[
                     AttachmentPayload(
                         id=str(a.id),
@@ -586,6 +616,7 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
                 ],
                 room_id=str(message.channel_id),
                 connection_id=self.connection_id,
+                channel_mentions=channel_mentions,
             ),
         ))
 
@@ -718,6 +749,10 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
         if extra_content_parts:
             tail = "\n".join(extra_content_parts)
             content = f"{content}\n{tail}" if content else tail
+
+        target_channel = await self._resolve_target_channel(room_id)
+        if target_channel is not None:
+            content, _ = resolve_discord_target_mentions(content, target_channel)
 
         send_kwargs: dict[str, Any] = {
             "username": message.user.name,

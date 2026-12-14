@@ -23,6 +23,12 @@ from swald.ipc import (
     UserPayload,
     WebhookMessageReceived,
 )
+from swald.mentions import (
+    extract_discord_mentions,
+    resolve_discord_member_id,
+    resolve_discord_target_mentions,
+    transform_outside_code,
+)
 from swald.protocols.commands import CommandHandler
 from swald.protocols.discord_voice import (
     DiscordVoiceConnection,
@@ -35,6 +41,8 @@ logger = logging.getLogger(__name__)
 
 intents = discord.Intents.default()
 intents.message_content = True
+# TODO: Replace privileged members intent with guild.query_members + TTL cache
+intents.members = True
 
 
 class DiscordProtocol(CommandHandler, VoiceAdapter):
@@ -340,14 +348,20 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
             return False
 
     def message_parsing(self, content: str) -> str:
-        content = re.sub(
-            r"<a?:(\w+):(\d+)>",
-            lambda match: (
-                f"[{match.group(1)}](https://cdn.discordapp.com/emojis/{match.group(2)}.webp?size=32)"
-            ),
+        return transform_outside_code(
             content,
+            lambda seg: re.sub(
+                r"<a?:(\w+):(\d+)>",
+                lambda match: (
+                    f"[{match.group(1)}](https://cdn.discordapp.com/emojis/{match.group(2)}.webp?size=32)"
+                ),
+                seg,
+            ),
         )
-        return content
+
+    def _extract_outgoing(self, content: str, message=None) -> tuple[str, dict[str, str]]:
+        content = self.message_parsing(content)
+        return extract_discord_mentions(content, message, self.bot)
 
     async def on_typing(self, channel, user, when):
         if user.id in self._webhook_user_ids | {self.bot.user.id}:
@@ -383,10 +397,12 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
             message = await channel.fetch_message(payload.message_id)
         except discord.NotFound:
             return
+        parsed_content, channel_mentions = self._extract_outgoing(message.content, message)
         self.to_bridge.put(MessageEdited(
             connection_id=self.connection_id,
             message_id=str(message.id),
-            content=self.message_parsing(message.content),
+            content=parsed_content,
+            channel_mentions=channel_mentions,
         ))
 
     async def edit_message(self, room_id, message_id, content):
@@ -536,6 +552,7 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
                 message_id=str(message.reference.message_id),
             )
 
+        parsed_content, channel_mentions = self._extract_outgoing(message.content, message)
         self.to_bridge.put(MessageReceived(
             connection_id=self.connection_id,
             message=MessagePayload(
@@ -546,7 +563,7 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
                     avatar_url=str(message.author.display_avatar.url),
                 ),
                 reference=reference,
-                content=self.message_parsing(message.content),
+                content=parsed_content,
                 attachments=[
                     AttachmentPayload(
                         id=str(a.id),
@@ -558,6 +575,7 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
                 ],
                 room_id=str(message.channel.id),
                 connection_id=self.connection_id,
+                channel_mentions=channel_mentions,
             ),
         ))
 
@@ -684,16 +702,27 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
             tail = "\n".join(extra_content_parts)
             content = f"{content}\n{tail}" if content else tail
 
+        content, resolved_user_ids = resolve_discord_target_mentions(content, channel)
+
         view = None
         if reply_to:
+            reply_author_name = None
             try:
                 ref = await channel.fetch_message(int(reply_to))
+                reply_author_name = getattr(ref.author, "name", None)
                 label = f"{ref.author.name} > {ref.content}"
             except (discord.NotFound, discord.HTTPException):
                 logger.warning(
                     f"Could not fetch replied message {reply_to} in {room_id}"
                 )
                 label = "Reply"
+            if reply_author_name:
+                reply_uid = resolve_discord_member_id(reply_author_name, channel)
+                if reply_uid:
+                    spoiler_ping = f"||<@{reply_uid}>||"
+                    content = f"{content} {spoiler_ping}" if content else spoiler_ping
+                    if reply_uid not in resolved_user_ids:
+                        resolved_user_ids.append(reply_uid)
             if channel.guild:
                 base = f"https://discord.com/channels/{channel.guild.id}/{room_id}"
             else:
@@ -707,12 +736,19 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
                 )
             )
 
+        allowed_mentions = discord.AllowedMentions(
+            everyone=False,
+            roles=False,
+            users=[discord.Object(id=int(uid)) for uid in resolved_user_ids if uid.isdigit()],
+        )
+
         send_kwargs: dict[str, Any] = {
             "wait": True,
             "username": message.user.name,
             "avatar_url": message.user.avatar_url,
             "files": files if files else None,
             "view": view,
+            "allowed_mentions": allowed_mentions,
         }
         if thread is not None:
             send_kwargs["thread"] = thread

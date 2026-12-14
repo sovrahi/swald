@@ -22,6 +22,11 @@ from swald.ipc import (
     UserPayload,
     WebhookMessageReceived,
 )
+from swald.mentions import (
+    match_member_name,
+    resolve_user_mentions,
+    transform_outside_code,
+)
 from swald.protocols.commands import CommandHandler
 from swald.protocols.livekit_voice import LiveKitVoiceConnection
 from swald.protocols.voice import VoiceAdapter
@@ -458,14 +463,150 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
             return False
 
     def message_parsing(self, content: str) -> str:
-        content = re.sub(
-            r"<a?:(\w+):(\d+)>",
-            lambda match: (
-                f"[{match.group(1)}](https://stoatusercontent.com/emojis/{match.group(2)}.webp?size=32)"
-            ),
+        if not content:
+            return content
+
+        def _replace_emoji(match: re.Match[str]) -> str:
+            emoji_id = match.group(1)
+            emoji = self.bot.get_emoji(emoji_id) if hasattr(self.bot, "get_emoji") else None
+            name = getattr(emoji, "name", None) or "emoji"
+            image = getattr(emoji, "image", None)
+            url = image.url() if image and hasattr(image, "url") else f"https://cdn.stoatusercontent.com/emojis/{emoji_id}"
+            return f"[{name}]({url})"
+
+        return transform_outside_code(
             content,
+            lambda seg: re.sub(r":([0-9A-Z]{26}):", _replace_emoji, seg),
         )
-        return content
+
+    async def _extract_outgoing(self, content: str, message=None) -> tuple[str, dict[str, str]]:
+        if not content:
+            return content, {}
+
+        # Resolve Stoat emojis first (fetching uncached emojis if needed)
+        emoji_ids = set(re.findall(r":([0-9A-Z]{26}):", content))
+        emoji_map: dict[str, tuple[str, str]] = {}
+        for eid in emoji_ids:
+            emoji = self.bot.get_emoji(eid) if hasattr(self.bot, "get_emoji") else None
+            if emoji is None and hasattr(self.bot, "fetch_emoji"):
+                try:
+                    emoji = await self.bot.fetch_emoji(eid)
+                except stoat.HTTPException:
+                    emoji = None
+            name = getattr(emoji, "name", None) or "emoji"
+            image = getattr(emoji, "image", None)
+            url = image.url() if image and hasattr(image, "url") else f"https://cdn.stoatusercontent.com/emojis/{eid}"
+            emoji_map[eid] = (name, url)
+
+        channel_mentions: dict[str, str] = {}
+        channel = getattr(message, "channel", None) if message else None
+        server = getattr(channel, "server", None) if channel else None
+
+        def _resolve_user_name(uid: str) -> str | None:
+            if server and hasattr(server, "get_member"):
+                member = server.get_member(uid)
+                if member:
+                    return getattr(member, "display_name", None) or getattr(member, "name", None)
+            if hasattr(self.bot, "get_user"):
+                user = self.bot.get_user(uid)
+                if user:
+                    return getattr(user, "display_name", None) or getattr(user, "name", None)
+            return None
+
+        def _resolve_role_name(rid: str) -> str | None:
+            if server and hasattr(server, "roles"):
+                for role in server.roles:
+                    if str(getattr(role, "id", "")) == rid:
+                        return getattr(role, "name", None)
+            return None
+
+        def _sub_segment(seg: str) -> str:
+            if emoji_map:
+                seg = re.sub(
+                    r":([0-9A-Z]{26}):",
+                    lambda m: f"[{emoji_map[m.group(1)][0]}]({emoji_map[m.group(1)][1]})"
+                    if m.group(1) in emoji_map
+                    else m.group(0),
+                    seg,
+                )
+            seg = re.sub(
+                r"<@([0-9A-Z]{26})>",
+                lambda m: f"@{_resolve_user_name(m.group(1))}"
+                if _resolve_user_name(m.group(1))
+                else m.group(0),
+                seg,
+            )
+            seg = re.sub(
+                r"<(?:%|@&)([A-Za-z0-9_-]+)>",
+                lambda m: f"@{_resolve_role_name(m.group(1))}"
+                if _resolve_role_name(m.group(1))
+                else m.group(0),
+                seg,
+            )
+            for m in re.finditer(r"<#([A-Za-z0-9_-]+)>", seg):
+                cid = m.group(1)
+                if cid not in channel_mentions and hasattr(self.bot, "get_channel"):
+                    ch = self.bot.get_channel(cid)
+                    if ch and getattr(ch, "name", None):
+                        channel_mentions[cid] = ch.name
+            return seg
+
+        return transform_outside_code(content, _sub_segment), channel_mentions
+
+    async def _resolve_target_mentions(self, content: str | None, channel) -> str | None:
+        if not content or "@" not in content:
+            return content
+        server = getattr(channel, "server", None)
+        if server is None and getattr(channel, "server_id", None) and hasattr(self.bot, "get_server"):
+            server = self.bot.get_server(channel.server_id)
+        if server is None:
+            return content
+
+        members = list(getattr(server, "members", []) or [])
+        candidates = [
+            (
+                str(m.id),
+                (
+                    getattr(m, "name", None),
+                    getattr(m, "display_name", None),
+                    getattr(m, "nickname", None),
+                ),
+            )
+            for m in members
+        ]
+
+        # Pre-fetch any @name not found in local member cache via query_members_by_name
+        extra_map: dict[str, str] = {}
+        if hasattr(server, "query_members_by_name"):
+            for m in re.finditer(r"(?<![<\w])@([^\s@<>`]+)", content):
+                q = m.group(1).rstrip(".,:!?;)]}\"'")
+                if not q or q.casefold() in {"everyone", "here", "online"}:
+                    continue
+                if match_member_name(q, candidates) is None and q.casefold() not in extra_map:
+                    try:
+                        found = await server.query_members_by_name(q)
+                        found_candidates = [
+                            (
+                                str(fm.id),
+                                (
+                                    getattr(fm, "name", None),
+                                    getattr(fm, "display_name", None),
+                                    getattr(fm, "nickname", None),
+                                ),
+                            )
+                            for fm in (found or [])
+                        ]
+                        uid = match_member_name(q, found_candidates)
+                        if uid:
+                            extra_map[q.casefold()] = uid
+                    except stoat.HTTPException:
+                        pass
+
+        def _lookup(name: str) -> str | None:
+            return match_member_name(name, candidates) or extra_map.get(name.casefold())
+
+        resolved, _ = resolve_user_mentions(content, _lookup)
+        return resolved
 
     async def _on_typing_start(self, event: stoat.ChannelStartTypingEvent):
         user_id = str(event.user_id)
@@ -489,14 +630,27 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
             return
         if hasattr(message, "webhook") and message.webhook:
             return
+        parsed_content, channel_mentions = await self._extract_outgoing(
+            message.content, message
+        )
         self.to_bridge.put(MessageEdited(
             connection_id=self.connection_id,
             message_id=str(message.id),
-            content=self.message_parsing(message.content),
+            content=parsed_content,
+            channel_mentions=channel_mentions,
         ))
 
     async def edit_message(self, room_id, message_id, content):
         try:
+            if content and "@" in content:
+                channel = self.bot.get_channel(room_id) if hasattr(self.bot, "get_channel") else None
+                if channel is None:
+                    try:
+                        channel = await self.bot.fetch_channel(room_id)
+                    except Exception:
+                        channel = None
+                if channel is not None:
+                    content = await self._resolve_target_mentions(content, channel)
             await self.bot.http.edit_message(
                 str(room_id), str(message_id), content=content
             )
@@ -563,6 +717,9 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
         except stoat.NoData:
             stoat_attachments = []
 
+        parsed_content, channel_mentions = await self._extract_outgoing(
+            message.content, message
+        )
         self.to_bridge.put(MessageReceived(
             connection_id=self.connection_id,
             message=MessagePayload(
@@ -573,7 +730,7 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
                     avatar_url=avatar_url,
                 ),
                 reference=reference,
-                content=self.message_parsing(message.content),
+                content=parsed_content,
                 attachments=[
                     AttachmentPayload(
                         id=str(a.id),
@@ -585,6 +742,7 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
                 ],
                 room_id=str(message.channel_id),
                 connection_id=self.connection_id,
+                channel_mentions=channel_mentions,
             ),
         ))
 
@@ -621,6 +779,8 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
             tail = "\n".join(extra_content_parts)
             content = f"{content}\n{tail}" if content else tail
 
+        content = await self._resolve_target_mentions(content, channel)
+
         replies = None
         if reply_to:
             replies = [stoat.Reply(id=reply_to, fail_if_not_exists=False)]
@@ -634,6 +794,8 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
             "attachments": attachments if attachments else None,
             "replies": replies,
             "masquerade": masquerade,
+            "mention_everyone": False,
+            "mention_online": False,
         }
         if content:
             send_kwargs["content"] = content

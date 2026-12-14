@@ -38,6 +38,7 @@ class MessagePayload:
     attachments: list[AttachmentPayload]
     room_id: str
     connection_id: str
+    channel_mentions: dict[str, str] = field(default_factory=dict)
 
 
 # Protocol -> Bridge
@@ -64,6 +65,7 @@ class MessageEdited:
     connection_id: str
     message_id: str
     content: str
+    channel_mentions: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

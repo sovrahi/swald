@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import multiprocessing
 import re
@@ -8,6 +9,7 @@ import time
 import uuid
 
 from swald.database import Database
+from swald.mentions import replace_channel_mentions
 from swald.ipc import (
     AttachmentPayload,
     ChannelInfo,
@@ -403,6 +405,25 @@ class Bridge:
             event.connection_id, event.thread_id
         )
 
+    async def _translate_channel_mentions(
+        self,
+        content: str,
+        source_connection_id: str,
+        target_connection_id: str,
+        channel_mentions: dict[str, str],
+    ) -> str:
+        if not content or "<#" not in content:
+            return content
+        channel_ids = set(re.findall(r"<#([A-Za-z0-9_-]+)>", content))
+        channel_map: dict[str, str] = {}
+        for cid in channel_ids:
+            linked = await self.database.get_linked_room_id(
+                source_connection_id, cid, target_connection_id
+            )
+            if linked:
+                channel_map[cid] = linked
+        return replace_channel_mentions(content, channel_map, channel_mentions)
+
     async def _on_message_received(self, event: MessageReceived):
         msg = event.message
 
@@ -463,11 +484,23 @@ class Bridge:
                 future = loop.create_future()
                 self._pending_sends[request_id] = future
 
+                translated_content = await self._translate_channel_mentions(
+                    msg.content,
+                    event.connection_id,
+                    link["linked_connection_id"],
+                    getattr(msg, "channel_mentions", {}),
+                )
+                target_msg = (
+                    dataclasses.replace(msg, content=translated_content)
+                    if translated_content != msg.content
+                    else msg
+                )
+
                 queue.put(SendMessage(
                     request_id=request_id,
                     internal_id=internal_id,
                     room_id=link["linked_thread_id"],
-                    message=msg,
+                    message=target_msg,
                     reply_to=reply_to,
                 ))
 
@@ -547,11 +580,23 @@ class Bridge:
                 future = loop.create_future()
                 self._pending_sends[request_id] = future
 
+                translated_content = await self._translate_channel_mentions(
+                    msg.content,
+                    event.connection_id,
+                    target_conn_id,
+                    getattr(msg, "channel_mentions", {}),
+                )
+                target_msg = (
+                    dataclasses.replace(msg, content=translated_content)
+                    if translated_content != msg.content
+                    else msg
+                )
+
                 queue.put(SendMessage(
                     request_id=request_id,
                     internal_id=internal_id,
                     room_id=target_room_id,
-                    message=msg,
+                    message=target_msg,
                     reply_to=reply_to,
                 ))
 
@@ -694,10 +739,16 @@ class Bridge:
                     f"{link['linked_connection_id']}:{target_room_id} "
                     f"message {link['linked_message_id']}"
                 )
+                translated_content = await self._translate_channel_mentions(
+                    event.content,
+                    event.connection_id,
+                    link["linked_connection_id"],
+                    getattr(event, "channel_mentions", {}),
+                )
                 queue.put(EditMessage(
                     room_id=target_room_id,
                     message_id=link["linked_message_id"],
-                    content=event.content,
+                    content=translated_content,
                 ))
 
     async def _on_typing_received(self, event: TypingReceived):
