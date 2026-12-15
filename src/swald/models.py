@@ -33,6 +33,7 @@ class Message:
     attachments: list[Attachment]
     room_id: str
     connection_id: str
+    pings_everyone: bool = False
 
 
 @dataclass

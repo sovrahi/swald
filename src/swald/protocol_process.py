@@ -7,6 +7,7 @@ import queue
 import threading
 from typing import Any
 
+from swald.mentions import neutralize_everyone
 from swald.ipc import (
     ChannelKind,
     ChannelsList,
@@ -296,6 +297,10 @@ def _payload_to_message(payload: MessagePayload):
             message_id=payload.reference.message_id,
         )
 
+    content = payload.content
+    if not payload.pings_everyone:
+        content = neutralize_everyone(content)
+
     return Message(
         id=payload.id,
         user=User(
@@ -304,7 +309,7 @@ def _payload_to_message(payload: MessagePayload):
             avatar_url=payload.user.avatar_url,
         ),
         reference=reference,
-        content=payload.content,
+        content=content,
         attachments=[
             Attachment(
                 id=a.id,
@@ -317,4 +322,5 @@ def _payload_to_message(payload: MessagePayload):
         ],
         room_id=payload.room_id,
         connection_id=payload.connection_id,
+        pings_everyone=payload.pings_everyone,
     )

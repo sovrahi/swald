@@ -286,6 +286,10 @@ class SpacebarProtocol(CommandHandler):
             )
 
         parsed_content, channel_mentions = self._extract_outgoing(message.content, message)
+        perms_for = getattr(message.channel, "permissions_for", None)
+        can_everyone = bool(
+            perms_for and perms_for(message.author).mention_everyone
+        )
         self.to_bridge.put(MessageReceived(
             connection_id=self.connection_id,
             message=MessagePayload(
@@ -309,6 +313,7 @@ class SpacebarProtocol(CommandHandler):
                 room_id=str(message.channel.id),
                 connection_id=self.connection_id,
                 channel_mentions=channel_mentions,
+                pings_everyone=bool(getattr(message, "mention_everyone", False)) and can_everyone,
             ),
         ))
 
@@ -432,8 +437,20 @@ class SpacebarProtocol(CommandHandler):
         sent_message = await webhook.send(**send_kwargs)
         if sent_message:
             self._sent_message_ids.add(sent_message.id)
-            return str(sent_message.id)
-        return None
+        if getattr(message, "pings_everyone", False):
+            # webhooks can't ping @everyone, so ping as the bot itself
+            try:
+                await (thread or channel).send(
+                    "@everyone ||(to make this ping work)||",
+                    allowed_mentions=discord.AllowedMentions(
+                        everyone=True, users=False, roles=False
+                    ),
+                )
+            except discord.HTTPException as e:
+                logger.warning(
+                    f"[{self.connection_id}] Could not ping @everyone in {room_id}: {e}"
+                )
+        return str(sent_message.id) if sent_message else None
 
     async def on_thread_create(self, thread):
         # No Spacebar support yet

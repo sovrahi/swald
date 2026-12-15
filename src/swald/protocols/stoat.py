@@ -24,6 +24,7 @@ from swald.ipc import (
 )
 from swald.mentions import (
     match_member_name,
+    neutralize_everyone,
     resolve_user_mentions,
     transform_outside_code,
 )
@@ -743,8 +744,24 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
                 room_id=str(message.channel_id),
                 connection_id=self.connection_id,
                 channel_mentions=channel_mentions,
+                pings_everyone=bool(
+                    getattr(getattr(message, "flags", None), "mention_everyone", False)
+                ),
             ),
         ))
+
+    async def _can_ping_everyone(self, channel) -> bool:
+        server = getattr(channel, "server", None)
+        if server is None or self.bot.user is None:
+            return False
+        try:
+            member = server.get_member(self.bot.user.id)
+            if member is None:
+                member = await server.fetch_member(self.bot.user.id)
+            perms = channel.permissions_for(member)
+            return bool(perms & stoat.Permissions.mention_everyone)
+        except (stoat.NotFound, stoat.HTTPException, stoat.NoData, AttributeError):
+            return False
 
     async def send_message(self, room_id: str, message, reply_to: str | None = None) -> str | None:
         channel = await self.bot.fetch_channel(room_id)
@@ -781,6 +798,12 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
 
         content = await self._resolve_target_mentions(content, channel)
 
+        pings_everyone = bool(getattr(message, "pings_everyone", False))
+        if pings_everyone:
+            pings_everyone = await self._can_ping_everyone(channel)
+            if not pings_everyone and content:
+                content = neutralize_everyone(content)
+
         replies = None
         if reply_to:
             replies = [stoat.Reply(id=reply_to, fail_if_not_exists=False)]
@@ -794,7 +817,7 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
             "attachments": attachments if attachments else None,
             "replies": replies,
             "masquerade": masquerade,
-            "mention_everyone": False,
+            "mention_everyone": pings_everyone,
             "mention_online": False,
         }
         if content:
@@ -812,6 +835,7 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
                     content=prefix + (content or ""),
                     attachments=attachments if attachments else None,
                     replies=replies,
+                    mention_everyone=pings_everyone,
                 )
             except stoat.Forbidden as e:
                 await self._warn_perm(

@@ -39,6 +39,7 @@ class MessagePayload:
     room_id: str
     connection_id: str
     channel_mentions: dict[str, str] = field(default_factory=dict)
+    pings_everyone: bool = False
 
 
 # Protocol -> Bridge

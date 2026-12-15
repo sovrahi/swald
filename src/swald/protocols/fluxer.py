@@ -27,6 +27,7 @@ from swald.patches.fluxer import THREAD_TYPES
 from swald.patches.fluxer import Channel as FluxerChannel
 from swald.mentions import (
     extract_discord_mentions,
+    neutralize_everyone,
     resolve_discord_target_mentions,
     transform_outside_code,
 )
@@ -371,6 +372,26 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
         except (fluxer.NotFound, fluxer.Forbidden):
             return False
 
+    async def _member_can_ping_everyone(self, guild, user_id) -> bool:
+        if guild is None:
+            return False
+        if user_id == guild.owner_id:
+            return True
+        try:
+            member = await guild.fetch_member(user_id)
+            roles = await guild.fetch_roles()
+        except (fluxer.NotFound, fluxer.Forbidden, fluxer.HTTPException):
+            return False
+        role_perms = 0
+        member_role_ids = set(member.roles)
+        for role in roles:
+            if role.id == guild.id or role.id in member_role_ids:
+                role_perms |= role.permissions or 0
+        needed = int(fluxer.Permissions.MENTION_EVERYONE) | int(
+            fluxer.Permissions.ADMINISTRATOR
+        )
+        return bool(role_perms & needed)
+
     async def _send_dm(self, user, content: str) -> bool:
         try:
             await user.send(content)
@@ -594,6 +615,14 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
             )
 
         parsed_content, channel_mentions = self._extract_outgoing(message.content, message)
+        guild = getattr(message, "guild", None)
+        if guild is None:
+            guild_id = getattr(message, "guild_id", None)
+            guild = self.bot.get_guild(guild_id) if guild_id else None
+        pings_everyone = (
+            "@everyone" in (message.content or "")
+            and await self._member_can_ping_everyone(guild, message.author.id)
+        )
         self.to_bridge.put(MessageReceived(
             connection_id=self.connection_id,
             message=MessagePayload(
@@ -617,6 +646,7 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
                 room_id=str(message.channel_id),
                 connection_id=self.connection_id,
                 channel_mentions=channel_mentions,
+                pings_everyone=pings_everyone,
             ),
         ))
 
@@ -754,6 +784,19 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
         if target_channel is not None:
             content, _ = resolve_discord_target_mentions(content, target_channel)
 
+        pings_everyone = bool(getattr(message, "pings_everyone", False))
+        if pings_everyone:
+            guild = None
+            if target_channel is not None:
+                guild = getattr(target_channel, "guild", None)
+                if guild is None and getattr(target_channel, "guild_id", None):
+                    guild = self.bot.get_guild(target_channel.guild_id)
+            pings_everyone = await self._member_can_ping_everyone(
+                guild, getattr(getattr(self.bot, "user", None), "id", None)
+            )
+            if not pings_everyone and content:
+                content = neutralize_everyone(content)
+
         send_kwargs: dict[str, Any] = {
             "username": message.user.name,
             "avatar_url": message.user.avatar_url,
@@ -771,6 +814,14 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
         sent_message = await webhook.send(**send_kwargs)
         if sent_message:
             self._sent_message_ids.add(sent_message.id)
+        if pings_everyone and target_channel is not None:
+            # webhooks can't ping @everyone, so ping as the bot itself
+            try:
+                await target_channel.send("@everyone ||(to make this ping work)||")
+            except fluxer.HTTPException as e:
+                logger.warning(
+                    f"[{self.connection_id}] Could not ping @everyone in {room_id}: {e}"
+                )
         return str(sent_message.id) if sent_message else None
 
     async def start(self):

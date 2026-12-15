@@ -21,6 +21,14 @@ def transform_outside_code(content: str, fn: Callable[[str], str]) -> str:
     return "".join(parts)
 
 
+def neutralize_everyone(content: str) -> str:
+    if not content or "@everyone" not in content:
+        return content
+    return transform_outside_code(
+        content, lambda seg: seg.replace("@everyone", "@ everyone")
+    )
+
+
 def replace_channel_mentions(
     content: str,
     channel_map: dict[str, str],

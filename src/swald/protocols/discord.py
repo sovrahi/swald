@@ -553,6 +553,10 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
             )
 
         parsed_content, channel_mentions = self._extract_outgoing(message.content, message)
+        perms_for = getattr(message.channel, "permissions_for", None)
+        can_everyone = bool(
+            perms_for and perms_for(message.author).mention_everyone
+        )
         self.to_bridge.put(MessageReceived(
             connection_id=self.connection_id,
             message=MessagePayload(
@@ -576,6 +580,7 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
                 room_id=str(message.channel.id),
                 connection_id=self.connection_id,
                 channel_mentions=channel_mentions,
+                pings_everyone=bool(getattr(message, "mention_everyone", False)) and can_everyone,
             ),
         ))
 
@@ -758,6 +763,19 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
         sent_message = await webhook.send(**send_kwargs)
         if sent_message:
             self._sent_message_ids.add(sent_message.id)
+        if getattr(message, "pings_everyone", False):
+            # usually webhooks can't ping @everyone, so ping as the bot itself
+            try:
+                await (thread or channel).send(
+                    "@everyone ||(to make this ping work)||",
+                    allowed_mentions=discord.AllowedMentions(
+                        everyone=True, users=False, roles=False
+                    ),
+                )
+            except discord.HTTPException as e:
+                logger.warning(
+                    f"[{self.connection_id}] Could not ping @everyone in {room_id}: {e}"
+                )
         return str(sent_message.id) if sent_message else None
 
     async def start(self):
