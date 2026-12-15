@@ -716,7 +716,7 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
                     f"Could not fetch replied message {reply_to} in {room_id}"
                 )
                 label = "Reply"
-            if reply_author_name:
+            if reply_author_name and getattr(ref, "webhook_id", None) is None:
                 reply_uid = resolve_discord_member_id(reply_author_name, channel)
                 if reply_uid:
                     spoiler_ping = f"||<@{reply_uid}>||"
