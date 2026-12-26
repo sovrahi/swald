@@ -100,6 +100,8 @@ class LiveKitVoiceConnection:
         kind = getattr(track, "kind", None)
         if kind != rtc.TrackKind.KIND_AUDIO:
             return
+        if publication.source == rtc.TrackSource.SOURCE_SCREENSHARE_AUDIO:
+            return
         if self._is_self_participant(participant):
             return
 
