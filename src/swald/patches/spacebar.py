@@ -52,6 +52,29 @@ def _sanitize_message_data(data: Any) -> Any:
     return data
 
 
+def _sanitize_guild_data(data: Any) -> Any:
+    """Drop voice_states entries with null/missing channel_id so py-cord's
+    Guild._from_data does not crash calling int(None)."""
+    if not isinstance(data, dict):
+        return data
+    voice_states = data.get("voice_states")
+    if isinstance(voice_states, list):
+        filtered = [
+            vs
+            for vs in voice_states
+            if isinstance(vs, dict) and vs.get("channel_id") is not None
+        ]
+        if len(filtered) != len(voice_states):
+            logger.debug(
+                "Spacebar compat: dropped %d voice_state(s) with null channel_id "
+                "in guild %s",
+                len(voice_states) - len(filtered),
+                data.get("id"),
+            )
+            data["voice_states"] = filtered
+    return data
+
+
 def _patch_parse_response():
     """Spacebar sends 'application/json; charset=utf-8' (or similar), which
     py-cord's parse_response does not match against its exact
@@ -138,6 +161,14 @@ def apply_compat_patch():
 
     discord.state.ConnectionState.parse_message_create = _patched_parse_message_create
     discord.state.ConnectionState.parse_message_update = _patched_parse_message_update
+
+    _orig_guild_from_data = discord.Guild._from_data
+
+    def _patched_guild_from_data(self, guild):
+        _sanitize_guild_data(guild)
+        return _orig_guild_from_data(self, guild)
+
+    discord.Guild._from_data = _patched_guild_from_data
 
 
 class SpacebarEndpoints:
