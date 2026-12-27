@@ -266,7 +266,6 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
     async def _request_join_call(
         self, room_id: str, node: str | None = None
     ) -> tuple[str, str]:
-        # Always pass explicit node/force_disconnect (not UNDEFINED) so stoat-py sends a JSON body
         try:
             return await self.bot.http.join_call(
                 room_id, node=node, force_disconnect=False
@@ -274,19 +273,8 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
         except stoat.HTTPException as exc:
             if exc.type == "UnknownNode":
                 discovered = await self._discover_voice_node()
-                try:
-                    return await self.bot.http.join_call(
-                        room_id, node=discovered, force_disconnect=False
-                    )
-                except stoat.HTTPException as exc2:
-                    if exc2.type in ("AlreadyConnected", "NotConnected"):
-                        return await self.bot.http.join_call(
-                            room_id, node=discovered, force_disconnect=True
-                        )
-                    raise
-            if exc.type in ("AlreadyConnected", "NotConnected"):
                 return await self.bot.http.join_call(
-                    room_id, node=node, force_disconnect=True
+                    room_id, node=discovered, force_disconnect=False
                 )
             raise
 
@@ -346,8 +334,10 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
                 pass
 
         existing = self._voice_links.get(room_id)
-        if existing is not None and existing.room.isconnected():
-            return
+        if existing is not None:
+            if existing.room.isconnected():
+                return
+            await self.leave_voice(room_id)
 
         channel = self.bot.channels.get(room_id)
         if channel is None:
@@ -364,16 +354,6 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
             )
             return
 
-        # TODO: Check that
-        # Stoat allows one active voice call per account
-        for prev_id in list(self._voice_links):
-            if prev_id != room_id:
-                logger.warning(
-                    f"[{self.connection_id}] Stoat only supports one active voice call per account; "
-                    f"leaving {prev_id} before joining {room_id}"
-                )
-                await self.leave_voice(prev_id)
-
         vs = self.bot.voice_states.get(room_id)
         node = vs.node if (vs is not None and vs.node) else None
         try:
@@ -387,6 +367,12 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
             if exc.type == "MissingPermission":
                 await self._warn_perm(
                     channel, "Connect / Speak", "join this voice channel", exc
+                )
+                return
+            if exc.type == "AlreadyConnected":
+                logger.warning(
+                    f"[{self.connection_id}] Cannot join Stoat voice channel {room_id}: "
+                    "server reports AlreadyConnected"
                 )
                 return
             raise
