@@ -6,11 +6,12 @@ import queue
 import tempfile
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import aiosqlite
 import discord
 import fluxer
+import stoat
 from fluxer.models.reaction import PartialEmoji as FluxerPartialEmoji
 
 from swald.bridge import Bridge
@@ -614,11 +615,16 @@ class ProtocolThreadsForumsAndReactionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(webhook.edit_message.await_args.kwargs["thread"], thread_obj)
 
         # 4. create_thread on ForumChannel uses webhook with thread_name, files, and requires_tag fallback
+        # Even when py-cord sets sent.channel = ForumChannel (id=40), thread_id must be the new thread (6000), NEVER 40!
         tag_default = SimpleNamespace(id=888, name="General")
         forum_ch.available_tags = [tag_default]
         forum_ch.requires_tag = True
         webhook.send.reset_mock()
-        webhook.send.return_value = SimpleNamespace(id=6000, channel=SimpleNamespace(id=6000))
+        webhook.send.return_value = SimpleNamespace(
+            id=6000,
+            channel=SimpleNamespace(id=40),  # py-cord sets sent.channel to the parent ForumChannel
+            _webhook_channel_id="6000",
+        )
         tid, fmid = await proto.create_thread(
             "40",
             "My Post",
@@ -639,6 +645,19 @@ class ProtocolThreadsForumsAndReactionsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(kw["username"], "Alice")
         self.assertEqual(kw["applied_tags"], ["888"])
         self.assertEqual(len(kw["files"]), 1)
+
+        # Even without _webhook_channel_id, sent.channel.id == forum_ch.id falls back to sent.id
+        webhook.send.return_value = SimpleNamespace(id=6002, channel=SimpleNamespace(id=40))
+        tid_fallback_id, fmid_fallback_id = await proto.create_thread(
+            "40",
+            "My Post 2",
+            Message(id="m1b", user=User("u", "Alice"), reference=None, content="Hi", attachments=[], room_id="r", connection_id="fx"),
+        )
+        self.assertEqual((tid_fallback_id, fmid_fallback_id), ("6002", "6002"))
+
+        # send_typing on ForumChannel (no trigger_typing) is a safe no-op
+        del forum_ch.trigger_typing
+        await proto.send_typing("40")
 
         # 4b. Webhook failure falls back to bot create_thread WITHOUT re-downloading attachment
         webhook.send = AsyncMock(
@@ -876,6 +895,90 @@ class ProtocolThreadsForumsAndReactionsTests(unittest.IsolatedAsyncioTestCase):
         await sb_proto.on_thread_delete(SimpleNamespace(id=111))
         self.assertEqual(_drain(sb_q)[0].thread_id, "111")
 
+        sb_forum.webhooks = AsyncMock(side_effect=AssertionError("must not query webhooks on ForumChannel"))
+        sb_forum.create_webhook = AsyncMock(side_effect=AssertionError("must not create webhook on ForumChannel"))
+        sb_forum.guild = sb_guild
+        sb_forum_thread = MagicMock(spec=discord.Thread)
+        del sb_forum_thread.webhooks
+        del sb_forum_thread.create_webhook
+        sb_forum_thread.id = 401
+        sb_forum_thread.parent = sb_forum
+        sb_forum_thread.guild = sb_guild
+        sb_existing = SimpleNamespace(content="**mistablizzard**: it worked :D", edit=AsyncMock())
+        sb_forum_thread.fetch_message = AsyncMock(return_value=sb_existing)
+        sb_proto.bot.get_channel = lambda cid: {40: sb_forum, 401: sb_forum_thread}.get(cid)
+
+        thread_wh = SimpleNamespace(
+            id=888,
+            user=sb_proto.bot.user,
+            send=AsyncMock(return_value=SimpleNamespace(id=9902)),
+            edit_message=AsyncMock(),
+        )
+        sb_proto.bot.http.channel_webhooks = AsyncMock(return_value=[])
+        sb_proto.bot.http.create_webhook = AsyncMock(return_value={"id": "888", "type": 1, "channel_id": "401"})
+
+        with patch.object(discord.Webhook, "from_state", return_value=thread_wh):
+            out_wh = await sb_proto.send_message(
+                "401",
+                Message(id="m0", user=User("u", "mistablizzard"), reference=None, content="via thread webhook", attachments=[], room_id="r", connection_id="fx"),
+            )
+        self.assertEqual(out_wh, "9902")
+        sb_proto.bot.http.channel_webhooks.assert_awaited_once_with(401)
+        sb_proto.bot.http.create_webhook.assert_awaited_once_with(401, name="swald")
+        self.assertNotIn("thread", thread_wh.send.await_args.kwargs)
+        self.assertEqual(thread_wh.send.await_args.kwargs["username"], "mistablizzard")
+        self.assertEqual(thread_wh.send.await_args.kwargs["content"], "via thread webhook")
+
+        # Editing a webhook message calls edit_message without thread=
+        await sb_proto.edit_message("401", "9902", "edited webhook msg")
+        self.assertIs(thread_wh.edit_message.await_args.kwargs["thread"], discord.utils.MISSING)
+
+        # Editing a bot-owned starter message (401 from webhook) falls back to bot edit
+        thread_wh.edit_message = AsyncMock(
+            side_effect=discord.HTTPException(
+                SimpleNamespace(status=401, reason="Unauthorized"),
+                {"message": "Message does not belong to webhook"},
+            )
+        )
+        await sb_proto.edit_message("401", "9901", "edited starter")
+        sb_existing.edit.assert_awaited_once()
+        self.assertEqual(sb_existing.edit.await_args.kwargs["content"], "**mistablizzard**: edited starter")
+
+        # If a thread itself rejects webhooks with HTTP 400, cache that thread ID and fall back to bot messages.
+        sb_forum_thread_2 = MagicMock(spec=discord.Thread)
+        del sb_forum_thread_2.webhooks
+        del sb_forum_thread_2.create_webhook
+        sb_forum_thread_2.id = 402
+        sb_forum_thread_2.parent = sb_forum
+        sb_forum_thread_2.guild = sb_guild
+        sb_forum_thread_2.send = AsyncMock(return_value=SimpleNamespace(id=9903))
+        sb_proto.bot.get_channel = lambda cid: {40: sb_forum, 402: sb_forum_thread_2}.get(cid)
+        sb_proto.bot.http.channel_webhooks = AsyncMock(return_value=[])
+        sb_proto.bot.http.create_webhook = AsyncMock(
+            side_effect=discord.HTTPException(
+                SimpleNamespace(status=400, reason="Bad Request"),
+                {"code": 400, "message": "Error: not a text channel"},
+            )
+        )
+
+        out1 = await sb_proto.send_message(
+            "402",
+            Message(id="m1", user=User("u", "mistablizzard"), reference=None, content="it worked :D", attachments=[], room_id="r", connection_id="fx"),
+        )
+        self.assertEqual(out1, "9903")
+        self.assertEqual(sb_forum_thread_2.send.await_args.kwargs["content"], "**mistablizzard**: it worked :D")
+        self.assertEqual(sb_proto.bot.http.create_webhook.await_count, 1)
+        self.assertIn(402, sb_proto._no_webhook_channels)
+        self.assertNotIn(40, sb_proto._no_webhook_channels)
+
+        # Second message skips create_webhook because thread 402 is cached as no-webhook
+        out2 = await sb_proto.send_message(
+            "402",
+            Message(id="m2", user=User("u", "mistablizzard"), reference=None, content="second msg", attachments=[], room_id="r", connection_id="fx"),
+        )
+        self.assertEqual(out2, "9903")
+        self.assertEqual(sb_proto.bot.http.create_webhook.await_count, 1)
+
         # protocol_process dispatches UpdateThread, AddReaction, RemoveReaction
         to_b: queue.Queue = queue.Queue()
         bq: asyncio.Queue = asyncio.Queue()
@@ -905,3 +1008,180 @@ class ProtocolThreadsForumsAndReactionsTests(unittest.IsolatedAsyncioTestCase):
                 await task
             except asyncio.CancelledError:
                 pass
+
+    async def test_edit_loop_guards_and_stoat_spacebar_fluxer_fixes(self):
+        # 1. Bridge suppresses echoed edits (no Discord <-> Spacebar ping-pong loop)
+        db = Database.from_config(":memory:")
+        await db.connect()
+        try:
+            bridge = Bridge(db)
+            q_fx, q_dc, q_sb = queue.Queue(), queue.Queue(), queue.Queue()
+            bridge.register_protocol_queue("fx", queue.Queue(), q_fx)
+            bridge.register_protocol_queue("dc", queue.Queue(), q_dc)
+            bridge.register_protocol_queue("sb", queue.Queue(), q_sb)
+            await db.create_bridge("b1", "fx", "r-fx")
+            await db.add_room_to_bridge("b1", "dc", "r-dc")
+            await db.add_room_to_bridge("b1", "sb", "r-sb")
+            await db.add_message_link("fx", "m-fx", "b1", "dc", "m-dc", room_id="r-fx", linked_room_id="r-dc")
+            await db.add_message_link("dc", "m-dc", "b1", "fx", "m-fx", room_id="r-dc", linked_room_id="r-fx")
+            await db.add_message_link("fx", "m-fx", "b1", "sb", "m-sb", room_id="r-fx", linked_room_id="r-sb")
+            await db.add_message_link("sb", "m-sb", "b1", "fx", "m-fx", room_id="r-sb", linked_room_id="r-fx")
+            await db.add_message_link("dc", "m-dc", "b1", "sb", "m-sb", room_id="r-dc", linked_room_id="r-sb")
+            await db.add_message_link("sb", "m-sb", "b1", "dc", "m-dc", room_id="r-sb", linked_room_id="r-dc")
+
+            await bridge.handle_event(MessageEdited(connection_id="fx", message_id="m-fx", content="v2"))
+            dc_edits = [x for x in _drain(q_dc) if isinstance(x, EditMessage)]
+            sb_edits = [x for x in _drain(q_sb) if isinstance(x, EditMessage)]
+            self.assertEqual(len(dc_edits), 1)
+            self.assertEqual(len(sb_edits), 1)
+
+            # Echoes coming back from dc and sb must be swallowed
+            await bridge.handle_event(MessageEdited(connection_id="dc", message_id="m-dc", content="v2"))
+            await bridge.handle_event(MessageEdited(connection_id="sb", message_id="m-sb", content="v2"))
+            self.assertEqual(_drain(q_fx), [])
+            self.assertEqual(_drain(q_dc), [])
+            self.assertEqual(_drain(q_sb), [])
+
+            # Subsequent real human edit on fx still propagates
+            await bridge.handle_event(MessageEdited(connection_id="fx", message_id="m-fx", content="v3"))
+            self.assertEqual(len([x for x in _drain(q_dc) if isinstance(x, EditMessage)]), 1)
+            self.assertEqual(len([x for x in _drain(q_sb) if isinstance(x, EditMessage)]), 1)
+        finally:
+            await bridge.close()
+            await db.close()
+
+        # 2. Discord & Spacebar ignore embed-unfurl and webhook/bot edits even when uncached in _sent_message_ids
+        for proto_cls in (DiscordProtocol, SpacebarProtocol):
+            q = queue.Queue()
+            kwargs = {"api": "https://sb.test"} if proto_cls is SpacebarProtocol else {}
+            proto = proto_cls("tok", "p1", q, **kwargs)
+            bot_msg = SimpleNamespace(
+                id=777,
+                content="https://example.com",
+                author=SimpleNamespace(id=555, bot=True),
+                webhook_id=555,
+                edited_at=datetime.datetime.now(datetime.UTC),
+            )
+            human_unfurl = SimpleNamespace(
+                id=778,
+                content="https://example.com",
+                author=SimpleNamespace(id=222, bot=False),
+                webhook_id=None,
+                edited_at=None,
+            )
+            ch = SimpleNamespace(
+                id=10,
+                fetch_message=AsyncMock(side_effect=lambda mid: {777: bot_msg, 778: human_unfurl}[mid]),
+            )
+            proto.bot.get_channel = lambda _cid, c=ch: c
+
+            # Embed-only payload (no "content" key) skips even fetch_message
+            await proto.on_raw_message_edit(
+                SimpleNamespace(message_id=778, channel_id=10, data={"id": "778", "embeds": [{"title": "x"}]})
+            )
+            self.assertEqual(_drain(q), [])
+            self.assertEqual(ch.fetch_message.await_count, 0)
+
+            # Webhook payload with content (e.g. after restart) is ignored
+            await proto.on_raw_message_edit(
+                SimpleNamespace(message_id=777, channel_id=10, data={"id": "777", "content": "x", "edited_timestamp": "2026-01-01T00:00:00Z"})
+            )
+            self.assertEqual(_drain(q), [])
+
+            # Full-message embed unfurl with edited_timestamp=None and edited_at=None is ignored
+            await proto.on_raw_message_edit(
+                SimpleNamespace(message_id=778, channel_id=10, data={"id": "778", "content": "https://example.com", "edited_timestamp": None})
+            )
+            self.assertEqual(_drain(q), [])
+
+        # 3. Stoat _on_message_update handles event.after=None safely (uncached messages)
+        st_q = queue.Queue()
+        st_proto = StoatProtocol("tok", "st1", st_q)
+        st_proto.bot._state = SimpleNamespace()
+        bot_user = SimpleNamespace(id="BOT-ID")
+        with patch.object(type(st_proto.bot), "user", new_callable=PropertyMock, return_value=bot_user):
+            # Embed/pin update with after=None and content=UNDEFINED -> no crash, ignored
+            await st_proto._on_message_update(
+                SimpleNamespace(
+                    after=None,
+                    message=SimpleNamespace(id="m-uncached", channel_id="c1", content=stoat.UNDEFINED),
+                )
+            )
+            self.assertEqual(_drain(st_q), [])
+
+            # Uncached bot-owned message edit -> fetched and ignored (author_id == bot_id)
+            own_fetched = SimpleNamespace(
+                id="m-own",
+                channel_id="c1",
+                content="hello",
+                webhook=None,
+                author_id="BOT-ID",
+                author=SimpleNamespace(id="BOT-ID", bot=True),
+            )
+            await st_proto._on_message_update(
+                SimpleNamespace(
+                    after=None,
+                    message=SimpleNamespace(
+                        id="m-own",
+                        channel_id="c1",
+                        content="hello",
+                        fetch=AsyncMock(return_value=own_fetched),
+                    ),
+                )
+            )
+            self.assertEqual(_drain(st_q), [])
+
+            # Uncached human edit -> fetched and forwarded
+            hum_fetched = SimpleNamespace(
+                id="m-hum2",
+                channel_id="c1",
+                content="edited uncached",
+                webhook=None,
+                author_id="U1",
+                author=SimpleNamespace(id="U1", bot=False),
+            )
+            await st_proto._on_message_update(
+                SimpleNamespace(
+                    after=None,
+                    message=SimpleNamespace(
+                        id="m-hum2",
+                        channel_id="c1",
+                        content="edited uncached",
+                        fetch=AsyncMock(return_value=hum_fetched),
+                    ),
+                )
+            )
+            st_edits = _drain(st_q)
+            self.assertEqual(len(st_edits), 1)
+            self.assertEqual(st_edits[0].content, "edited uncached")
+
+        # 4. Spacebar compat parses JSON-string webhook responses instead of returning None
+        from swald.patches.spacebar import apply_compat_patch
+
+        apply_compat_patch()
+        raw_json = (
+            '{"id":"1588209646215134019","channel_id":"1551357875159168397",'
+            '"author":{"id":"1581702841366602252","username":"u","discriminator":"0000","avatar":null},'
+            '"content":"hi","timestamp":"2026-12-31T15:00:00+00:00","edited_timestamp":null,'
+            '"tts":false,"mention_everyone":false,"mentions":[],"mention_roles":[],'
+            '"type":0}'
+        )
+        dummy_wh = MagicMock(spec=discord.Webhook)
+        dummy_wh._state = MagicMock()
+        dummy_wh.channel = None
+        parsed_msg = discord.Webhook._create_message(dummy_wh, raw_json)
+        self.assertIsNotNone(parsed_msg)
+        self.assertEqual(parsed_msg.id, 1588209646215134019)
+
+        # 5. Fluxer edit_message swallows 404 UNKNOWN_MESSAGE cleanly
+        fx_q = queue.Queue()
+        fx_proto = FluxerProtocol("tok", "fx1", fx_q)
+        fx_wh = SimpleNamespace(
+            edit_message=AsyncMock(
+                side_effect=fluxer.NotFound(404, "UNKNOWN_MESSAGE", "Message wasn't found.")
+            )
+        )
+        fx_proto._resolve_webhook = AsyncMock(return_value=(fx_wh, None))
+        fx_proto._resolve_target_channel = AsyncMock(return_value=None)
+        await fx_proto.edit_message("1580250723352838144", "1588209646068301824", "hello")
+        self.assertIn(1588209646068301824, fx_proto._sent_message_ids)

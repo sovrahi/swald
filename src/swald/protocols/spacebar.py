@@ -64,6 +64,7 @@ class SpacebarProtocol(PycordThreadAndReactionMixin, CommandHandler):
         self.bot = discord.Client(intents=intents)
         self._webhooks: dict[int, discord.Webhook] = {}
         self._webhook_user_ids: set[int] = set()
+        self._no_webhook_channels: set[int] = set()
         self._sent_message_ids = RecentIds()
         self._perm_warns: dict[int, float] = {}
 
@@ -252,19 +253,45 @@ class SpacebarProtocol(PycordThreadAndReactionMixin, CommandHandler):
 
     async def send_typing(self, room_id):
         channel = await self._resolve_channel(room_id)
-        if not channel:
+        if not channel or not hasattr(channel, "trigger_typing"):
             return
         await channel.trigger_typing()
 
     async def on_raw_message_edit(self, payload):
         if payload.message_id in self._sent_message_ids:
             return
+        raw_data = getattr(payload, "data", None)
+        if isinstance(raw_data, dict):
+            if "content" not in raw_data:
+                return
+            if raw_data.get("webhook_id"):
+                return
+            author_data = raw_data.get("author")
+            if isinstance(author_data, dict):
+                if author_data.get("bot"):
+                    return
+                raw_aid = author_data.get("id")
+                if raw_aid is not None and str(raw_aid).isdigit() and int(raw_aid) in self._webhook_user_ids:
+                    return
         channel = await self._resolve_channel(payload.channel_id)
         if not channel:
             return
         try:
             message = await channel.fetch_message(payload.message_id)
-        except discord.NotFound:
+        except (discord.NotFound, discord.Forbidden):
+            return
+        author = getattr(message, "author", None)
+        if (
+            getattr(author, "bot", False)
+            or getattr(author, "id", None) in self._webhook_user_ids
+            or getattr(message, "webhook_id", None) is not None
+        ):
+            return
+        if (
+            isinstance(raw_data, dict)
+            and raw_data.get("edited_timestamp") is None
+            and getattr(message, "edited_at", None) is None
+        ):
             return
         parsed_content, channel_mentions = self._extract_outgoing(message.content, message)
         self.to_bridge.put(MessageEdited(
@@ -284,23 +311,64 @@ class SpacebarProtocol(PycordThreadAndReactionMixin, CommandHandler):
             channel = channel.parent
         if channel is None:
             return
-        try:
-            webhook = await self._get_webhook(channel)
-        except discord.HTTPException as e:
-            if getattr(e, "code", None) == 50013 or getattr(e, "status", None) == 403:
-                await self._warn_webhook_perm(channel, e)
-            raise
+        # Spacebar forbids webhooks on ForumChannels, but allows them directly on Threads
+        webhook_target = (
+            thread
+            if thread is not None and isinstance(channel, discord.ForumChannel)
+            else channel
+        )
+        webhook_thread = None if webhook_target is thread else thread
+        webhook = None
+        if webhook_target.id not in self._no_webhook_channels:
+            try:
+                webhook = await self._get_webhook(webhook_target)
+            except discord.HTTPException as e:
+                if getattr(e, "code", None) == 50013 or getattr(e, "status", None) == 403:
+                    await self._warn_webhook_perm(channel, e)
+                    raise
+                if getattr(e, "status", None) == 400:
+                    self._no_webhook_channels.add(webhook_target.id)
+                else:
+                    raise
         content, resolved_user_ids = resolve_discord_target_mentions(content, channel)
         allowed_mentions = discord.AllowedMentions(
             everyone=False,
             roles=False,
             users=[discord.Object(id=int(uid)) for uid in resolved_user_ids if uid.isdigit()],
         )
-        await webhook.edit_message(
-            int(message_id), content=content,
-            thread=thread if thread is not None else MISSING,
-            allowed_mentions=allowed_mentions,
-        )
+        if str(message_id).isdigit():
+            self._sent_message_ids.add(int(message_id))
+        if webhook is not None:
+            try:
+                await webhook.edit_message(
+                    int(message_id), content=content,
+                    thread=webhook_thread if webhook_thread is not None else MISSING,
+                    allowed_mentions=allowed_mentions,
+                )
+                return
+            except discord.HTTPException as e:
+                if getattr(e, "status", None) != 401:
+                    logger.debug(
+                        f"[{self.connection_id}] Could not edit webhook message {message_id}: {e}"
+                    )
+                    return
+                # 401 means the message belongs to the bot
+
+        # Fallback for channels where Spacebar does not allow webhooks (e.g. ForumChannel threads)
+        target = thread or channel
+        try:
+            existing = await target.fetch_message(int(message_id))
+            prefix = ""
+            if existing.content and existing.content.startswith("**"):
+                colon_idx = existing.content.find("**: ")
+                if colon_idx != -1:
+                    prefix = existing.content[: colon_idx + 4]
+            await existing.edit(
+                content=f"{prefix}{content}",
+                allowed_mentions=allowed_mentions,
+            )
+        except (discord.NotFound, discord.HTTPException) as e:
+            logger.debug(f"[{self.connection_id}] Could not edit bot message {message_id}: {e}")
 
     async def on_raw_message_delete(self, payload):
         self.to_bridge.put(MessageDeleted(
@@ -382,19 +450,36 @@ class SpacebarProtocol(PycordThreadAndReactionMixin, CommandHandler):
         ))
 
     async def _get_webhook(
-        self, channel: discord.TextChannel | discord.ForumChannel
+        self, channel: discord.TextChannel | discord.ForumChannel | discord.Thread
     ) -> discord.Webhook:
         if channel.id in self._webhooks:
             return self._webhooks[channel.id]
-        webhooks = await channel.webhooks()
+        if hasattr(channel, "webhooks"):
+            webhooks = await channel.webhooks()
+        else:
+            # py-cord's discord.Thread has no .webhooks() / .create_webhook() helpers, but Spacebar supports webhook endpoints directly on thread channels.
+            state = self.bot._connection
+            raw = await self.bot.http.channel_webhooks(channel.id)
+            webhooks = [discord.Webhook.from_state(d, state=state) for d in raw]
         for wh in webhooks:
             if wh.user == self.bot.user:
                 self._webhooks[channel.id] = wh
-                self._webhook_user_ids.add(wh.user.id)
+                if wh.user is not None:
+                    self._webhook_user_ids.add(wh.user.id)
+                if getattr(wh, "id", None) is not None:
+                    self._webhook_user_ids.add(wh.id)
                 return wh
-        wh = await channel.create_webhook(name="swald")
+        if hasattr(channel, "create_webhook"):
+            wh = await channel.create_webhook(name="swald")
+        else:
+            state = self.bot._connection
+            data = await self.bot.http.create_webhook(channel.id, name="swald")
+            wh = discord.Webhook.from_state(data, state=state)
         self._webhooks[channel.id] = wh
-        self._webhook_user_ids.add(wh.user.id)
+        if wh.user is not None:
+            self._webhook_user_ids.add(wh.user.id)
+        if getattr(wh, "id", None) is not None:
+            self._webhook_user_ids.add(wh.id)
         return wh
 
     async def _warn_webhook_perm(self, channel, exc: Exception):
@@ -429,12 +514,29 @@ class SpacebarProtocol(PycordThreadAndReactionMixin, CommandHandler):
             channel = channel.parent
         if channel is None:
             raise ValueError(f"Parent channel of thread {room_id} not found")
-        try:
-            webhook = await self._get_webhook(channel)
-        except discord.HTTPException as e:
-            if getattr(e, "code", None) == 50013 or getattr(e, "status", None) == 403:
-                await self._warn_webhook_perm(channel, e)
-            raise
+        # Spacebar forbids webhooks on ForumChannels, but allows creating a webhook directly on the Thread channel itself.
+        webhook_target = (
+            thread
+            if thread is not None and isinstance(channel, discord.ForumChannel)
+            else channel
+        )
+        webhook_thread = None if webhook_target is thread else thread
+        webhook = None
+        if webhook_target.id not in self._no_webhook_channels:
+            try:
+                webhook = await self._get_webhook(webhook_target)
+            except discord.HTTPException as e:
+                if getattr(e, "code", None) == 50013 or getattr(e, "status", None) == 403:
+                    await self._warn_webhook_perm(channel, e)
+                    raise
+                if getattr(e, "status", None) == 400:
+                    logger.info(
+                        f"[{self.connection_id}] Webhooks unsupported on channel "
+                        f"{webhook_target.id}, falling back to bot messages: {e}"
+                    )
+                    self._no_webhook_channels.add(webhook_target.id)
+                else:
+                    raise
 
         file_blobs, extra_content_parts = await prepare_attachment_bytes(
             room_id, self.connection_id, self.max_attachment_bridge, message
@@ -455,6 +557,42 @@ class SpacebarProtocol(PycordThreadAndReactionMixin, CommandHandler):
             users=[discord.Object(id=int(uid)) for uid in resolved_user_ids if uid.isdigit()],
         )
 
+        if webhook is None:
+            target = thread or channel
+            bot_content = f"**{message.user.name}**: {content}"
+            ref = None
+            if reply_to:
+                ref = discord.MessageReference(
+                    message_id=int(reply_to),
+                    channel_id=int(room_id),
+                    guild_id=channel.guild.id if getattr(channel, "guild", None) else None,
+                    fail_if_not_exists=False,
+                )
+            send_kwargs = {
+                "content": bot_content,
+                "allowed_mentions": allowed_mentions,
+            }
+            if files:
+                send_kwargs["files"] = files
+            if ref is not None:
+                send_kwargs["reference"] = ref
+            sent_message = await target.send(**send_kwargs)
+            if sent_message:
+                self._sent_message_ids.add(sent_message.id)
+            if getattr(message, "pings_everyone", False):
+                try:
+                    await target.send(
+                        "@everyone ||(to make this ping work)||",
+                        allowed_mentions=discord.AllowedMentions(
+                            everyone=True, users=False, roles=False
+                        ),
+                    )
+                except discord.HTTPException as e:
+                    logger.warning(
+                        f"[{self.connection_id}] Could not ping @everyone in {room_id}: {e}"
+                    )
+            return str(sent_message.id) if sent_message else None
+
         message_reference = None
         if reply_to:
             message_reference = {
@@ -472,8 +610,8 @@ class SpacebarProtocol(PycordThreadAndReactionMixin, CommandHandler):
             "message_reference": message_reference,
             "allowed_mentions": allowed_mentions,
         }
-        if thread is not None:
-            send_kwargs["thread"] = thread
+        if webhook_thread is not None:
+            send_kwargs["thread"] = webhook_thread
         if content:
             send_kwargs["content"] = content
 

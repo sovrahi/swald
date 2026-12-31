@@ -394,6 +394,14 @@ class PycordThreadAndReactionMixin:
                 send_kwargs["applied_tags"] = [str(t.id) for t in matched_tags]
             sent = await webhook.send(**send_kwargs)
         except (discord.HTTPException, aiohttp.ClientError, TypeError, AttributeError) as e:
+            if (
+                isinstance(e, discord.HTTPException)
+                and getattr(e, "status", None) == 400
+                and "not a text channel" in str(e).casefold()
+            ):
+                no_wh = getattr(self, "_no_webhook_channels", None)
+                if no_wh is not None:
+                    no_wh.add(channel.id)
             logger.warning(
                 f"[{self.connection_id}] Webhook forum post creation failed in "
                 f"{channel.id}, falling back to bot create_thread: {e}"
@@ -402,10 +410,15 @@ class PycordThreadAndReactionMixin:
 
         if sent is not None and isinstance(getattr(sent, "id", None), (int, str)):
             self._sent_message_ids.add(sent.id)
-            ch_id = getattr(getattr(sent, "channel", None), "id", None)
-            created_thread_id = str(
-                ch_id if isinstance(ch_id, (int, str)) else sent.id
-            )
+            raw_ch_id = getattr(sent, "_webhook_channel_id", None)
+            if isinstance(raw_ch_id, (int, str)) and str(raw_ch_id) != str(channel.id):
+                created_thread_id = str(raw_ch_id)
+            else:
+                ch_id = getattr(getattr(sent, "channel", None), "id", None)
+                if isinstance(ch_id, (int, str)) and str(ch_id) != str(channel.id):
+                    created_thread_id = str(ch_id)
+                else:
+                    created_thread_id = str(sent.id)
             return created_thread_id, str(sent.id)
         return None
 
@@ -438,19 +451,24 @@ class PycordThreadAndReactionMixin:
                 content = f"{content}\n{tail}" if content else tail
 
             if message is not None:
-                webhook_result = await self._try_create_forum_post_via_webhook(
-                    channel, post_name, message, content, file_blobs, matched_tags
-                )
-                if webhook_result is not None:
-                    return webhook_result
+                no_wh = getattr(self, "_no_webhook_channels", None)
+                if no_wh is None or channel.id not in no_wh:
+                    webhook_result = await self._try_create_forum_post_via_webhook(
+                        channel, post_name, message, content, file_blobs, matched_tags
+                    )
+                    if webhook_result is not None:
+                        return webhook_result
 
             create_kwargs: dict[str, Any] = {}
             if file_blobs:
                 create_kwargs["files"] = build_discord_files(file_blobs)
             if matched_tags:
                 create_kwargs["applied_tags"] = matched_tags
+            fallback_body = content or post_name
+            if message is not None and getattr(message, "user", None) and getattr(message.user, "name", None):
+                fallback_body = f"**{message.user.name}**: {fallback_body}"
             thread = await channel.create_thread(
-                post_name, content or post_name, **create_kwargs
+                post_name, fallback_body, **create_kwargs
             )
             first_message_id = thread.last_message_id or thread.id
             return str(thread.id), (

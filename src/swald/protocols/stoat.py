@@ -620,13 +620,47 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
             pass
 
     async def _on_message_update(self, event: stoat.MessageUpdateEvent):
-        message = event.after
-        if str(message.id) in self._sent_message_ids:
+        partial = getattr(event, "message", None)
+        message = getattr(event, "after", None)
+        msg_id = (
+            str(message.id)
+            if message is not None
+            else (str(partial.id) if partial is not None else "")
+        )
+        if not msg_id or msg_id in self._sent_message_ids:
             return
-        if hasattr(message, "webhook") and message.webhook:
+        if partial is not None:
+            partial_content = getattr(partial, "content", stoat.UNDEFINED)
+            if partial_content is stoat.UNDEFINED:
+                return
+        if message is None:
+            fetch = getattr(partial, "fetch", None)
+            if not callable(fetch):
+                return
+            try:
+                message = await fetch()
+            except (stoat.NotFound, stoat.HTTPException) as e:
+                logger.debug(
+                    f"[{self.connection_id}] Could not fetch uncached edited message {msg_id}: {e}"
+                )
+                return
+            if message is None:
+                return
+        if getattr(message, "webhook", None):
+            return
+        author = getattr(message, "author", None)
+        if getattr(author, "bot", False):
+            return
+        bot_user = getattr(self.bot, "user", None)
+        bot_user_id = str(bot_user.id) if bot_user is not None else None
+        author_id = getattr(message, "author_id", None) or getattr(author, "id", None)
+        if bot_user_id and author_id and str(author_id) == bot_user_id:
+            return
+        content = getattr(message, "content", None)
+        if not isinstance(content, str):
             return
         parsed_content, channel_mentions = await self._extract_outgoing(
-            message.content, message
+            content, message
         )
         self.to_bridge.put(MessageEdited(
             connection_id=self.connection_id,
@@ -637,13 +671,14 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
         ))
 
     async def edit_message(self, room_id, message_id, content):
+        self._sent_message_ids.add(str(message_id))
         try:
             if content and "@" in content:
                 channel = self.bot.get_channel(room_id) if hasattr(self.bot, "get_channel") else None
                 if channel is None:
                     try:
                         channel = await self.bot.fetch_channel(room_id)
-                    except Exception:
+                    except stoat.HTTPException:
                         channel = None
                 if channel is not None:
                     content = await self._resolve_target_mentions(content, channel)

@@ -92,6 +92,10 @@ class Bridge:
             tuple[str, str], list[tuple[str | None, bool | None, bool | None, float]]
         ] = {}
         self._THREAD_UPDATE_ECHO_TTL = 10.0
+        self._recent_message_edits: dict[
+            tuple[str, str], list[tuple[str, float]]
+        ] = {}
+        self._MESSAGE_EDIT_ECHO_TTL = 15.0
         self._room_kinds: dict[tuple[str, str], ChannelKind] = {}
         self._room_guilds: dict[tuple[str, str], str | None] = {}
         self._bridge_kinds: dict[str, ChannelKind] = {}
@@ -912,6 +916,31 @@ class Bridge:
                 ))
 
     async def _on_message_edited(self, event: MessageEdited):
+        now = time.monotonic()
+        edit_key = (event.connection_id, event.message_id)
+        pending_edits = self._recent_message_edits.get(edit_key)
+        if pending_edits:
+            alive = [(c, exp) for c, exp in pending_edits if exp >= now]
+            matched_idx = next(
+                (i for i, (c, _) in enumerate(alive) if c == event.content),
+                None,
+            )
+            if matched_idx is not None:
+                alive.pop(matched_idx)
+                if alive:
+                    self._recent_message_edits[edit_key] = alive
+                else:
+                    self._recent_message_edits.pop(edit_key, None)
+                logger.debug(
+                    f"[bridge] Ignoring echoed edit for "
+                    f"{event.connection_id}:{event.message_id}"
+                )
+                return
+            if alive:
+                self._recent_message_edits[edit_key] = alive
+            else:
+                self._recent_message_edits.pop(edit_key, None)
+
         logger.info(
             f"[{event.connection_id}] Message edited: {event.message_id}"
         )
@@ -920,6 +949,15 @@ class Bridge:
         )
         if not links:
             return
+
+        if len(self._recent_message_edits) > 2000:
+            self._recent_message_edits = {
+                k: [(c, exp) for c, exp in entries if exp >= now]
+                for k, entries in self._recent_message_edits.items()
+            }
+            self._recent_message_edits = {
+                k: v for k, v in self._recent_message_edits.items() if v
+            }
 
         for link in links:
             queue = self._from_queue(link["linked_connection_id"])
@@ -945,6 +983,16 @@ class Bridge:
                     link["linked_connection_id"],
                     getattr(event, "channel_mentions", {}),
                 )
+                target_key = (link["linked_connection_id"], link["linked_message_id"])
+                target_entries = [
+                    (c, exp)
+                    for c, exp in self._recent_message_edits.get(target_key, ())
+                    if exp >= now
+                ]
+                target_entries.append(
+                    (translated_content, now + self._MESSAGE_EDIT_ECHO_TTL)
+                )
+                self._recent_message_edits[target_key] = target_entries
                 queue.put(EditMessage(
                     room_id=target_room_id,
                     message_id=link["linked_message_id"],

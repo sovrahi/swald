@@ -182,6 +182,8 @@ async def patched_send(
     if wait:
         if data is not None:
             msg = self._create_message(data)
+            if msg is not None and isinstance(data, dict) and data.get("channel_id"):
+                msg._webhook_channel_id = str(data["channel_id"])
         else:
             msg = None
 

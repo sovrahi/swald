@@ -436,19 +436,45 @@ class DiscordProtocol(PycordThreadAndReactionMixin, CommandHandler, VoiceAdapter
 
     async def send_typing(self, room_id):
         channel = await self._resolve_channel(room_id)
-        if not channel:
+        if not channel or not hasattr(channel, "trigger_typing"):
             return
         await channel.trigger_typing()
 
     async def on_raw_message_edit(self, payload):
         if payload.message_id in self._sent_message_ids:
             return
+        raw_data = getattr(payload, "data", None)
+        if isinstance(raw_data, dict):
+            if "content" not in raw_data:
+                return
+            if raw_data.get("webhook_id"):
+                return
+            author_data = raw_data.get("author")
+            if isinstance(author_data, dict):
+                if author_data.get("bot"):
+                    return
+                raw_aid = author_data.get("id")
+                if raw_aid is not None and str(raw_aid).isdigit() and int(raw_aid) in self._webhook_user_ids:
+                    return
         channel = await self._resolve_channel(payload.channel_id)
         if not channel:
             return
         try:
             message = await channel.fetch_message(payload.message_id)
-        except discord.NotFound:
+        except (discord.NotFound, discord.Forbidden):
+            return
+        author = getattr(message, "author", None)
+        if (
+            getattr(author, "bot", False)
+            or getattr(author, "id", None) in self._webhook_user_ids
+            or getattr(message, "webhook_id", None) is not None
+        ):
+            return
+        if (
+            isinstance(raw_data, dict)
+            and raw_data.get("edited_timestamp") is None
+            and getattr(message, "edited_at", None) is None
+        ):
             return
         parsed_content, channel_mentions = self._extract_outgoing(message.content, message)
         self.to_bridge.put(MessageEdited(
@@ -486,6 +512,8 @@ class DiscordProtocol(PycordThreadAndReactionMixin, CommandHandler, VoiceAdapter
             roles=False,
             users=[discord.Object(id=int(uid)) for uid in resolved_user_ids if uid.isdigit()],
         )
+        if str(message_id).isdigit():
+            self._sent_message_ids.add(int(message_id))
         try:
             await webhook.edit_message(
                 int(message_id),
@@ -637,10 +665,14 @@ class DiscordProtocol(PycordThreadAndReactionMixin, CommandHandler, VoiceAdapter
             if wh.user == self.bot.user:
                 self._webhooks[channel.id] = wh
                 self._webhook_user_ids.add(wh.user.id)
+                if getattr(wh, "id", None) is not None:
+                    self._webhook_user_ids.add(wh.id)
                 return wh
         wh = await channel.create_webhook(name="swald")
         self._webhooks[channel.id] = wh
         self._webhook_user_ids.add(wh.user.id)
+        if getattr(wh, "id", None) is not None:
+            self._webhook_user_ids.add(wh.id)
         return wh
 
     async def send_message(self, room_id: str, message, reply_to: str | None = None) -> str | None:

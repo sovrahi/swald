@@ -508,14 +508,20 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
 
     async def send_typing(self, room_id):
         channel = await self.bot.fetch_channel(int(room_id))
-        if not channel:
+        if not channel or not hasattr(channel, "trigger_typing"):
             return
         await channel.trigger_typing()
 
     async def on_message_edit(self, message):
         if message.id in self._sent_message_ids:
             return
-        if message.author.bot or message.author.id in self._webhook_user_ids:
+        if (
+            message.author.bot
+            or message.author.id in self._webhook_user_ids
+            or getattr(message, "webhook_id", None) is not None
+        ):
+            return
+        if hasattr(message, "edited_timestamp") and message.edited_timestamp is None:
             return
         parsed_content, channel_mentions = self._extract_outgoing(message.content, message)
         self.to_bridge.put(MessageEdited(
@@ -887,9 +893,16 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
         channel = await self._resolve_target_channel(room_id)
         if channel is not None:
             content, _ = resolve_discord_target_mentions(content, channel)
-        await webhook.edit_message(
-            int(message_id), content=content, thread_id=thread_id
-        )
+        if str(message_id).isdigit():
+            self._sent_message_ids.add(int(message_id))
+        try:
+            await webhook.edit_message(
+                int(message_id), content=content, thread_id=thread_id
+            )
+        except (fluxer.NotFound, fluxer.HTTPException, aiohttp.ClientError) as e:
+            logger.debug(
+                f"[{self.connection_id}] Could not edit message {message_id}: {e}"
+            )
 
     async def on_message_delete(self, data):
         self.to_bridge.put(MessageDeleted(
@@ -1063,10 +1076,14 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
             if wh.user.id == self.bot.user.id:
                 self._webhooks[channel_id] = wh
                 self._webhook_user_ids.add(wh.user.id)
+                if getattr(wh, "id", None) is not None:
+                    self._webhook_user_ids.add(wh.id)
                 return wh
         wh = await self.bot.create_webhook(channel_id, name="swald")
         self._webhooks[channel_id] = wh
         self._webhook_user_ids.add(wh.user.id)
+        if getattr(wh, "id", None) is not None:
+            self._webhook_user_ids.add(wh.id)
         return wh
 
     async def _resolve_webhook(self, room_id: str) -> tuple[fluxer.Webhook, int | str | None]:

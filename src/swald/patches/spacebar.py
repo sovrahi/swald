@@ -103,6 +103,22 @@ def _patch_parse_response():
 
     http_mod.parse_response = _patched_parse_response
 
+    webhook_async_mod = import_module("discord.webhook.async_")
+    _orig_webhook_request = webhook_async_mod.AsyncWebhookAdapter.request
+
+    async def _patched_webhook_request(self, *args, **kwargs):
+        data = await _orig_webhook_request(self, *args, **kwargs)
+        if isinstance(data, str):
+            stripped = data.lstrip()
+            if stripped[:1] in ("{", "["):
+                try:
+                    return json.loads(stripped)
+                except ValueError:
+                    pass
+        return data
+
+    webhook_async_mod.AsyncWebhookAdapter.request = _patched_webhook_request
+
 
 def apply_compat_patch():
     global _compat_applied
@@ -115,6 +131,13 @@ def apply_compat_patch():
     _orig_webhook_create = discord.Webhook._create_message
 
     def _patched_webhook_create(self, data):
+        if isinstance(data, str):
+            stripped = data.lstrip()
+            if stripped[:1] == "{":
+                try:
+                    data = json.loads(stripped)
+                except ValueError:
+                    pass
         if isinstance(data, dict):
             if "pinned" not in data:
                 logger.debug("Spacebar compat: injecting missing 'pinned' field")
