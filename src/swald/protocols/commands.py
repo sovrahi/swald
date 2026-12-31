@@ -108,6 +108,12 @@ class CommandHandler:
         match = re.fullmatch(r"<#([^>]+)>", raw.strip())
         return match.group(1) if match else raw.strip()
 
+    def _message_room_id(self, message) -> str:
+        channel = getattr(message, "channel", None)
+        if channel is not None and getattr(channel, "id", None) is not None:
+            return str(channel.id)
+        return str(getattr(message, "channel_id", ""))
+
     def _resolve_target_room(
         self, message, channel_arg: str | None = None
     ) -> tuple[str, ChannelKind] | None:
@@ -116,8 +122,21 @@ class CommandHandler:
             if not self._channel_exists(target_id):
                 return None
             return target_id, self._channel_kind(target_id)
-        room_id = str(message.channel.id)
+        room_id = self._message_room_id(message)
         return room_id, self._channel_kind(room_id)
+
+    async def _resolve_target_room_async(
+        self, message, channel_arg: str | None = None
+    ) -> tuple[str, ChannelKind] | None:
+        resolved = self._resolve_target_room(message, channel_arg)
+        if resolved is not None:
+            return resolved
+        if channel_arg is not None:
+            fetcher = getattr(self, "_resolve_uncached_room", None)
+            if fetcher is not None:
+                target_id = self._parse_channel_arg(channel_arg)
+                return await fetcher(target_id)
+        return None
 
     def _resolve_voice_target(
         self, message, channel_arg: str | None = None
@@ -185,7 +204,7 @@ class CommandHandler:
             return True
 
         cmd = args[0].lower()
-        room_id = str(message.channel.id)
+        room_id = self._message_room_id(message)
 
         if cmd == "ping":
             result = await send_command(
@@ -200,7 +219,7 @@ class CommandHandler:
             return True
 
         if cmd == "list":
-            target = self._resolve_target_room(message, args[1] if len(args) > 1 else None)
+            target = await self._resolve_target_room_async(message, args[1] if len(args) > 1 else None)
             if not target:
                 await self._send_response(message, "Channel not found on this connection.")
                 return True
@@ -215,7 +234,7 @@ class CommandHandler:
             return True
 
         if cmd == "create":
-            target = self._resolve_target_room(message, args[1] if len(args) > 1 else None)
+            target = await self._resolve_target_room_async(message, args[1] if len(args) > 1 else None)
             if not target:
                 await self._send_response(message, "Channel not found on this connection.")
                 return True
@@ -230,7 +249,7 @@ class CommandHandler:
             return True
 
         if cmd == "add":
-            target = self._resolve_target_room(message, args[1] if len(args) > 1 else None)
+            target = await self._resolve_target_room_async(message, args[1] if len(args) > 1 else None)
             if not target:
                 await self._send_response(message, "Channel not found on this connection.")
                 return True
@@ -260,7 +279,7 @@ class CommandHandler:
                     f"Usage: `{self.command_prefix}join <code> [channel]`"
                 )
                 return True
-            target = self._resolve_target_room(message, args[2] if len(args) > 2 else None)
+            target = await self._resolve_target_room_async(message, args[2] if len(args) > 2 else None)
             if not target:
                 await self._send_response(message, "Channel not found on this connection.")
                 return True
@@ -275,7 +294,7 @@ class CommandHandler:
             return True
 
         if cmd == "leave":
-            target = self._resolve_target_room(message, args[1] if len(args) > 1 else None)
+            target = await self._resolve_target_room_async(message, args[1] if len(args) > 1 else None)
             if not target:
                 await self._send_response(message, "Channel not found on this connection.")
                 return True

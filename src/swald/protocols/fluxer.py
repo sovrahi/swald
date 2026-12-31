@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import io
 import logging
 import re
@@ -12,18 +13,21 @@ from swald.ipc import (
     AttachmentPayload,
     ChannelInfo,
     ChannelKind,
+    EmojiPayload,
     MessageDeleted,
     MessageEdited,
     MessagePayload,
     MessageReceived,
     MessageReferencePayload,
+    ReactionAdded,
+    ReactionRemoved,
     ThreadCreated,
     ThreadDeleted,
+    ThreadUpdated,
     TypingReceived,
     UserPayload,
     WebhookMessageReceived,
 )
-from swald.patches.fluxer import THREAD_TYPES
 from swald.patches.fluxer import Channel as FluxerChannel
 from swald.mentions import (
     extract_discord_mentions,
@@ -32,6 +36,10 @@ from swald.mentions import (
     transform_outside_code,
 )
 from swald.protocols.commands import CommandHandler
+from swald.protocols.helpers import (
+    find_custom_emoji_by_name,
+    prepare_attachment_bytes,
+)
 from swald.protocols.livekit_voice import LiveKitVoiceConnection
 from swald.protocols.voice import VoiceAdapter
 from swald.recent import RecentIds
@@ -69,6 +77,7 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
         self._guild_voice_rooms: dict[int, str] = {}
         self._user_voice_channel: dict[int, tuple[int, int]] = {}
         self._known_bot_ids: set[int] = set()
+        self._thread_states: dict[int, tuple[str | None, bool | None, bool | None]] = {}
 
         self.bot.event(self.on_ready)
         self.bot.event(self.on_guild_join)
@@ -77,7 +86,10 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
         self.bot.event(self.on_message_edit)
         self.bot.event(self.on_typing_start)
         self.bot.event(self.on_thread_create)
+        self.bot.event(self.on_thread_update)
         self.bot.event(self.on_thread_delete)
+        self.bot.event(self.on_raw_reaction_add)
+        self.bot.event(self.on_raw_reaction_remove)
         self.bot.event(self.on_voice_state_update)
 
     async def on_ready(self):
@@ -91,9 +103,37 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
         )
         for guild in self.bot.guilds:
             self._sync_guild_voice_states(guild.id)
+            await self._sync_guild_active_threads(guild.id)
 
     async def on_guild_join(self, guild) -> None:
         self._sync_guild_voice_states(guild.id)
+        await self._sync_guild_active_threads(guild.id)
+
+    async def _sync_guild_active_threads(self, guild_id: int) -> None:
+        http = getattr(self.bot, "_http", None)
+        if http is None or not hasattr(http, "get_guild_active_threads"):
+            return
+        try:
+            data = await http.get_guild_active_threads(guild_id)
+        except (fluxer.HTTPException, aiohttp.ClientError, OSError) as e:
+            logger.warning(
+                f"[{self.connection_id}] Could not fetch active threads for guild {guild_id}: {e}"
+            )
+            return
+        threads = data.get("threads", []) if isinstance(data, dict) else (data or [])
+        guild = self.bot._guilds.get(guild_id)
+        for thread_data in threads:
+            if not isinstance(thread_data, dict) or "id" not in thread_data:
+                continue
+            ch = FluxerChannel.from_data(thread_data, http)
+            ch._guild = guild
+            self.bot._channels[ch.id] = ch
+            meta = thread_data.get("thread_metadata") or {}
+            self._thread_states[ch.id] = (
+                ch.name,
+                meta.get("archived") if "archived" in meta else None,
+                meta.get("locked") if "locked" in meta else None,
+            )
 
     def _sync_guild_voice_states(self, guild_id: int) -> None:
         channel_counts: dict[int, int] = {}
@@ -111,45 +151,88 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
     async def list_channels(self) -> list[ChannelInfo]:
         channels = []
         for guild in self.bot.guilds:
+            raw_gid = getattr(guild, "id", None)
+            guild_id = str(raw_gid) if raw_gid is not None else None
             guild_channels = {
                 ch.id: ch for ch in self.bot.guild_channels(guild.id)
             }
             for channel in guild_channels.values():
+                is_thread = bool(getattr(channel, "is_thread", False))
+                is_forum = bool(getattr(channel, "is_forum", False))
                 if channel.is_voice_channel:
                     kind: ChannelKind = "voice"
+                elif is_forum:
+                    kind = "forum"
                 elif channel.type in (
                     fluxer.ChannelType.GUILD_TEXT,
                     fluxer.ChannelType.GUILD_ANNOUNCEMENT,
-                ) or channel.is_thread:
+                ) or is_thread:
                     kind = "text"
                 else:
                     continue
                 category = None
+                category_id = None
                 if channel.parent_id and channel.parent_id in guild_channels:
                     category = guild_channels[channel.parent_id].name
+                    category_id = str(channel.parent_id)
                 channels.append(ChannelInfo(
                     id=str(channel.id),
                     name=channel.name,
                     category=category,
                     guild=guild.name,
                     kind=kind,
+                    guild_id=guild_id,
+                    category_id=category_id if not is_thread else None,
+                    parent_id=str(channel.parent_id) if (is_thread and channel.parent_id) else None,
+                    topic=getattr(channel, "topic", None),
+                    position=getattr(channel, "position", None),
+                    nsfw=bool(getattr(channel, "nsfw", False)),
+                    is_thread=is_thread,
                 ))
         return channels
+
+    @staticmethod
+    def _channel_kind_for(channel) -> ChannelKind:
+        if channel is None:
+            return "text"
+        if getattr(channel, "is_forum", False):
+            return "forum"
+        if getattr(channel, "is_voice_channel", False):
+            return "voice"
+        if getattr(channel, "is_category", False):
+            return "category"
+        return "text"
 
     def _channel_kind(self, room_id: str) -> ChannelKind:
         try:
             channel = self.bot.get_channel(int(room_id))
         except ValueError:
             return "text"
-        if channel is not None and channel.is_voice_channel:
-            return "voice"
-        return "text"
+        return self._channel_kind_for(channel)
 
     def _channel_exists(self, room_id: str) -> bool:
         try:
             return self.bot.get_channel(int(room_id)) is not None
         except ValueError:
             return False
+
+    async def _resolve_uncached_room(
+        self, room_id: str
+    ) -> tuple[str, ChannelKind] | None:
+        channel = await self._resolve_target_channel(room_id)
+        if channel is None:
+            return None
+        return room_id, self._channel_kind_for(channel)
+
+    async def _send_response(self, message, content: str):
+        try:
+            channel = getattr(message, "channel", None)
+            if channel is None and getattr(message, "channel_id", None) is not None:
+                channel = await self._resolve_target_channel(str(message.channel_id))
+            if channel is not None:
+                await channel.send(content)
+        except Exception:
+            logger.exception(f"[{self.connection_id}] Failed to send response")
 
     def _author_voice_channel_id(self, message) -> str | None:
         guild = getattr(message, "guild", None)
@@ -440,67 +523,203 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
             message_id=str(message.id),
             content=parsed_content,
             channel_mentions=channel_mentions,
+            room_id=str(getattr(message, "channel_id", "")),
         ))
 
-    async def on_thread_create(self, channel, newly_created: bool = False):
+    async def _fetch_forum_starter_message(self, channel):
+        if hasattr(channel, "fetch_message"):
+            for attempt in range(3):
+                try:
+                    return await channel.fetch_message(channel.id)
+                except (fluxer.NotFound, fluxer.Forbidden, fluxer.HTTPException, aiohttp.ClientError) as e:
+                    if attempt < 2:
+                        await asyncio.sleep(0.25)
+                    else:
+                        logger.debug(
+                            f"[{self.connection_id}] Could not fetch starter message {channel.id}: {e}"
+                        )
+        if hasattr(channel, "fetch_messages"):
+            try:
+                messages = await channel.fetch_messages(limit=1)
+            except (fluxer.NotFound, fluxer.Forbidden, fluxer.HTTPException, aiohttp.ClientError) as e:
+                logger.warning(
+                    f"[{self.connection_id}] Could not fetch messages for forum post {channel.id}: {e}"
+                )
+                messages = []
+            if messages:
+                return messages[-1]
+        return None
+
+    async def on_thread_create(self, channel, newly_created: bool | None = False):
         logger.info(
             f"[{self.connection_id}] Thread created: "
             f"{channel.name} ({channel.id}) in {channel.parent_id}"
         )
-        if not newly_created:
+        if newly_created is False:
             return
-        parent = self.bot.get_channel(int(channel.parent_id or 0))
-        if parent is None or not parent.is_forum:
+        if newly_created is None:
+            created_at = getattr(channel, "created_at", None)
+            if (
+                created_at is not None
+                and datetime.datetime.now(datetime.UTC) - created_at
+                > datetime.timedelta(seconds=15)
+            ):
+                return
+
+        parent_id = getattr(channel, "parent_id", None)
+        if not parent_id:
             return
-        await asyncio.sleep(1)
-        first_message = None
-        try:
-            messages = await channel.fetch_messages(limit=1)
-        except Exception:
-            logger.warning(
-                f"[{self.connection_id}] Could not fetch first message "
-                f"of new forum post {channel.id}"
+        parent = self.bot.get_channel(int(parent_id))
+        if parent is None:
+            parent = await self._resolve_target_channel(str(parent_id))
+        if parent is None:
+            return
+
+        is_forum = bool(getattr(parent, "is_forum", False))
+        is_text = getattr(parent, "type", None) in (
+            fluxer.ChannelType.GUILD_TEXT,
+            fluxer.ChannelType.GUILD_ANNOUNCEMENT,
+        )
+        if not is_forum and not is_text:
+            return
+
+        if is_forum:
+            msg = await self._fetch_forum_starter_message(channel)
+            first_message = None
+            if msg is not None:
+                if (
+                    getattr(msg.author, "bot", False)
+                    or getattr(msg.author, "id", None) in self._webhook_user_ids
+                ):
+                    return
+                parsed_content, channel_mentions = self._extract_outgoing(
+                    msg.content, msg
+                )
+                guild = getattr(channel, "guild", None)
+                if guild is None and getattr(channel, "guild_id", None):
+                    guild = self.bot.get_guild(channel.guild_id)
+                pings_everyone = (
+                    "@everyone" in (msg.content or "")
+                    and await self._member_can_ping_everyone(guild, msg.author.id)
+                )
+                first_message = MessagePayload(
+                    id=str(msg.id),
+                    user=UserPayload(
+                        id=str(msg.author.id),
+                        name=msg.author.username,
+                        avatar_url=msg.author.avatar_url,
+                    ),
+                    reference=None,
+                    content=parsed_content,
+                    attachments=[
+                        AttachmentPayload(
+                            id=str(a.id),
+                            filename=a.filename,
+                            url=a.url,
+                            size=a.size,
+                        )
+                        for a in msg.attachments
+                    ],
+                    room_id=str(channel.id),
+                    connection_id=self.connection_id,
+                    channel_mentions=channel_mentions,
+                    pings_everyone=pings_everyone,
+                )
+            self._thread_states[int(channel.id)] = (
+                channel.name,
+                None,
+                None,
             )
-            messages = []
-        if messages:
-            msg = messages[0]
-            first_message = MessagePayload(
-                id=str(msg.id),
-                user=UserPayload(
-                    id=str(msg.author.id),
-                    name=msg.author.username,
-                    avatar_url=msg.author.avatar_url,
-                ),
-                reference=None,
-                content=self.message_parsing(msg.content),
-                attachments=[
-                    AttachmentPayload(
-                        id=str(a.id),
-                        filename=a.filename,
-                        url=a.url,
-                        size=a.size,
-                    )
-                    for a in msg.attachments
-                ],
-                room_id=str(channel.id),
+            self.to_bridge.put(ThreadCreated(
                 connection_id=self.connection_id,
-            )
+                thread_id=str(channel.id),
+                name=channel.name or "forum post",
+                parent_room_id=str(parent_id),
+                newly_created=True,
+                first_message=first_message,
+                starter_message_id=str(msg.id) if msg is not None else str(channel.id),
+                is_forum_post=True,
+            ))
+            return
+
+        self._thread_states[int(channel.id)] = (channel.name, None, None)
         self.to_bridge.put(ThreadCreated(
             connection_id=self.connection_id,
             thread_id=str(channel.id),
-            name=channel.name or "forum post",
-            parent_room_id=str(channel.parent_id),
+            name=channel.name or "thread",
+            parent_room_id=str(parent_id),
             newly_created=True,
-            first_message=first_message,
+            first_message=None,
+            starter_message_id=str(channel.id),
+            is_forum_post=False,
+        ))
+
+    async def on_thread_update(self, channel, data: dict[str, Any] | None = None):
+        meta = (data or {}).get("thread_metadata") or {}
+        cur_name = getattr(channel, "name", None)
+        cur_archived = meta.get("archived") if "archived" in meta else None
+        cur_locked = meta.get("locked") if "locked" in meta else None
+
+        tid = int(channel.id)
+        prev = self._thread_states.get(tid)
+        self._thread_states[tid] = (
+            cur_name if cur_name is not None else (prev[0] if prev else None),
+            cur_archived if cur_archived is not None else (prev[1] if prev else None),
+            cur_locked if cur_locked is not None else (prev[2] if prev else None),
+        )
+
+        if prev is not None:
+            prev_name, prev_archived, prev_locked = prev
+            changed_name = cur_name if (cur_name is not None and cur_name != prev_name) else None
+            changed_archived = (
+                cur_archived
+                if (cur_archived is not None and cur_archived != prev_archived)
+                else None
+            )
+            changed_locked = (
+                cur_locked
+                if (cur_locked is not None and cur_locked != prev_locked)
+                else None
+            )
+        else:
+            # First time seeing this thread via update
+            changed_name = cur_name if (data is None or "name" in data) else None
+            changed_archived = cur_archived
+            changed_locked = cur_locked
+
+        if changed_name is None and changed_archived is None and changed_locked is None:
+            return
+        self.to_bridge.put(ThreadUpdated(
+            connection_id=self.connection_id,
+            thread_id=str(channel.id),
+            name=changed_name,
+            archived=changed_archived,
+            locked=changed_locked,
         ))
 
     async def on_thread_delete(self, data):
+        self._thread_states.pop(int(data["id"]), None)
         self.to_bridge.put(ThreadDeleted(
             connection_id=self.connection_id,
             thread_id=str(data["id"]),
         ))
 
-    async def create_thread(self, room_id: str, name: str, message) -> tuple[str, str | None] | None:
+    @staticmethod
+    def _build_fluxer_files(file_blobs: list[tuple[str, bytes]]) -> list[fluxer.File]:
+        return [
+            fluxer.File(io.BytesIO(data), filename=filename)
+            for filename, data in file_blobs
+        ]
+
+    async def create_thread(
+        self,
+        room_id: str,
+        name: str,
+        message,
+        *,
+        starter_message_id: str | None = None,
+        applied_tags: list[str] | None = None,
+    ) -> tuple[str, str | None] | None:
         """Create a forum post (or a thread) in a room.
 
         Returns (thread_id, first_message_id); first_message_id is set when
@@ -513,42 +732,142 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
             except fluxer.NotFound:
                 raise ValueError(f"Channel {room_id} not found")
 
-        content_parts = []
-        if message is not None:
-            if message.content:
-                content_parts.append(message.content)
-            for a in message.attachments:
-                content_parts.append(f"{a.filename}: {a.url}")
-        content = "\n".join(content_parts)
-
         if channel.is_forum:
+            post_name = (name or "forum post")[:100]
+            file_blobs, extra_parts = await prepare_attachment_bytes(
+                room_id, self.connection_id, self.max_attachment_bridge, message
+            )
+            content = message.content if message and message.content else None
+            if extra_parts:
+                tail = "\n".join(extra_parts)
+                content = f"{content}\n{tail}" if content else tail
+
+            if message is not None:
+                resolved_content, _ = resolve_discord_target_mentions(
+                    content, channel
+                )
+                try:
+                    webhook = await self._get_webhook(str(channel.id))
+                    send_kwargs: dict[str, Any] = {
+                        "username": message.user.name,
+                        "avatar_url": message.user.avatar_url,
+                        "thread_name": post_name,
+                        "wait": True,
+                    }
+                    if resolved_content:
+                        send_kwargs["content"] = resolved_content
+                    elif not file_blobs:
+                        send_kwargs["content"] = post_name
+                    if file_blobs:
+                        send_kwargs["files"] = self._build_fluxer_files(file_blobs)
+                    sent = await webhook.send(**send_kwargs)
+                except (fluxer.HTTPException, aiohttp.ClientError, TypeError, AttributeError) as e:
+                    logger.warning(
+                        f"[{self.connection_id}] Webhook forum post creation failed in "
+                        f"{channel.id}, falling back to start_thread: {e}"
+                    )
+                    sent = None
+
+                if sent is not None and isinstance(getattr(sent, "id", None), (int, str)):
+                    self._sent_message_ids.add(sent.id)
+                    ch_id = getattr(sent, "channel_id", None)
+                    thread_id = str(
+                        ch_id if isinstance(ch_id, (int, str)) else sent.id
+                    )
+                    self.bot._channels[int(thread_id)] = FluxerChannel.from_data(
+                        {
+                            "id": thread_id,
+                            "name": post_name,
+                            "type": 11,
+                            "guild_id": str(channel.guild_id),
+                            "parent_id": str(channel.id),
+                        },
+                        self.bot._http,
+                    )
+                    self._thread_states[int(thread_id)] = (post_name, False, False)
+                    return thread_id, str(sent.id)
+
+            content_parts = []
+            if content:
+                content_parts.append(content)
+            elif message is not None:
+                for a in message.attachments:
+                    content_parts.append(f"{a.filename}: {a.url}")
+            fallback_content = "\n".join(content_parts) or post_name
             payload = {
-                "name": (name or "forum post")[:100],
-                "message": {"content": content or name or "forum post"},
+                "name": post_name,
+                "message": {"content": fallback_content},
             }
             data = await self.bot._http.start_thread(channel.id, payload)
             thread_id = data["id"]
-            first_message_id = (data.get("message") or {}).get("id")
+            first_message_id = (
+                (data.get("message") or {}).get("id")
+                or data.get("last_message_id")
+            )
             self.bot._channels[int(thread_id)] = FluxerChannel.from_data(
                 {**data, "type": 11, "guild_id": str(channel.guild_id),
                  "parent_id": str(channel.id)},
                 self.bot._http,
             )
-            return thread_id, first_message_id
+            self._thread_states[int(thread_id)] = (post_name, False, False)
+            return str(thread_id), (
+                str(first_message_id) if first_message_id else None
+            )
 
         if channel.type in (fluxer.ChannelType.GUILD_TEXT,
                             fluxer.ChannelType.GUILD_ANNOUNCEMENT):
-            data = await self.bot._http.start_thread(
-                channel.id, {"name": (name or "thread")[:100], "type": 11}
-            )
+            thread_name = (name or "thread")[:100]
+            data = None
+            if starter_message_id:
+                try:
+                    data = await self.bot._http.start_thread_from_message(
+                        channel.id, starter_message_id, {"name": thread_name}
+                    )
+                except (fluxer.NotFound, fluxer.Forbidden, fluxer.HTTPException, aiohttp.ClientError) as e:
+                    logger.debug(
+                        f"[{self.connection_id}] Could not attach thread to starter message "
+                        f"{starter_message_id}, creating standalone thread: {e}"
+                    )
+                    data = None
+            if data is None:
+                data = await self.bot._http.start_thread(
+                    channel.id, {"name": thread_name, "type": 11}
+                )
             self.bot._channels[int(data["id"])] = FluxerChannel.from_data(
                 {**data, "guild_id": str(channel.guild_id),
                  "parent_id": str(channel.id)},
                 self.bot._http,
             )
-            return data["id"], None
+            self._thread_states[int(data["id"])] = (thread_name, False, False)
+            return str(data["id"]), None
 
         return None
+
+    async def update_thread(
+        self,
+        thread_id: str,
+        *,
+        name: str | None = None,
+        archived: bool | None = None,
+        locked: bool | None = None,
+    ):
+        kwargs: dict[str, Any] = {}
+        if name is not None:
+            kwargs["name"] = name[:100]
+        if archived is not None:
+            kwargs["archived"] = archived
+        if locked is not None:
+            kwargs["locked"] = locked
+        if not kwargs:
+            return
+        try:
+            await self.bot._http.modify_channel(int(thread_id), **kwargs)
+        except fluxer.Forbidden as e:
+            await self._warn_perm(
+                thread_id, "Manage Threads", "sync thread updates", e
+            )
+        except (fluxer.NotFound, fluxer.HTTPException, aiohttp.ClientError) as e:
+            logger.debug(f"[{self.connection_id}] Could not update thread {thread_id}: {e}")
 
     async def _resolve_target_channel(self, room_id: str):
         channel = self.bot.get_channel(int(room_id)) if str(room_id).isdigit() else None
@@ -576,7 +895,93 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
         self.to_bridge.put(MessageDeleted(
             connection_id=self.connection_id,
             message_id=str(data["id"]),
+            room_id=str(data.get("channel_id", "")),
         ))
+
+    def _reaction_emoji_payload(self, emoji) -> EmojiPayload:
+        is_custom = bool(getattr(emoji, "id", None))
+        if is_custom:
+            name = getattr(emoji, "name", None) or ""
+            return EmojiPayload(
+                name=name,
+                id=str(emoji.id),
+                animated=bool(getattr(emoji, "animated", False)),
+                is_custom=True,
+            )
+        uni = getattr(emoji, "unicode", None) or getattr(emoji, "name", None) or ""
+        return EmojiPayload(name=uni, is_custom=False)
+
+    async def on_raw_reaction_add(self, payload):
+        if self.bot.user is not None and payload.user_id == self.bot.user.id:
+            return
+        emoji = self._reaction_emoji_payload(payload.emoji)
+        if not emoji.name:
+            return
+        self.to_bridge.put(ReactionAdded(
+            connection_id=self.connection_id,
+            room_id=str(payload.channel_id),
+            message_id=str(payload.message_id),
+            user_id=str(payload.user_id),
+            emoji=emoji,
+        ))
+
+    async def on_raw_reaction_remove(self, payload):
+        if self.bot.user is not None and payload.user_id == self.bot.user.id:
+            return
+        emoji = self._reaction_emoji_payload(payload.emoji)
+        if not emoji.name:
+            return
+        self.to_bridge.put(ReactionRemoved(
+            connection_id=self.connection_id,
+            room_id=str(payload.channel_id),
+            message_id=str(payload.message_id),
+            user_id=str(payload.user_id),
+            emoji=emoji,
+        ))
+
+    async def _resolve_target_emoji(self, emoji: EmojiPayload, room_id: str) -> Any | None:
+        if not emoji.is_custom:
+            return emoji.name
+        channel = await self._resolve_target_channel(room_id)
+        guild = None
+        if channel is not None:
+            guild = getattr(channel, "guild", None)
+            if guild is None and getattr(channel, "guild_id", None):
+                guild = self.bot.get_guild(channel.guild_id)
+        if guild is not None and hasattr(guild, "fetch_emojis"):
+            try:
+                emojis = await guild.fetch_emojis()
+            except (fluxer.HTTPException, aiohttp.ClientError) as e:
+                logger.debug(
+                    f"[{self.connection_id}] Could not fetch guild emojis for {room_id}: {e}"
+                )
+                return None
+            return find_custom_emoji_by_name(emoji.name, emojis)
+        return None
+
+    async def add_reaction(self, room_id: str, message_id: str, emoji: EmojiPayload):
+        target_emoji = await self._resolve_target_emoji(emoji, room_id)
+        if target_emoji is None:
+            return
+        try:
+            await self.bot._http.add_reaction(int(room_id), int(message_id), target_emoji)
+        except fluxer.Forbidden as e:
+            await self._warn_perm(
+                room_id, "Add Reactions", "bridge message reactions", e
+            )
+        except (fluxer.NotFound, fluxer.HTTPException, aiohttp.ClientError) as e:
+            logger.debug(f"[{self.connection_id}] Could not add reaction {emoji.name}: {e}")
+
+    async def remove_reaction(self, room_id: str, message_id: str, emoji: EmojiPayload):
+        target_emoji = await self._resolve_target_emoji(emoji, room_id)
+        if target_emoji is None:
+            return
+        try:
+            await self.bot._http.delete_reaction(
+                int(room_id), int(message_id), target_emoji, "@me"
+            )
+        except (fluxer.NotFound, fluxer.Forbidden, fluxer.HTTPException, aiohttp.ClientError) as e:
+            logger.debug(f"[{self.connection_id}] Could not remove reaction {emoji.name}: {e}")
 
     async def delete_message(self, room_id: str, message_id: str):
         await self.bot.delete_message(int(room_id), int(message_id))
@@ -749,31 +1154,10 @@ class FluxerProtocol(CommandHandler, VoiceAdapter):
             await self._warn_webhook_perm(room_id, e)
             raise
 
-        files = []
-        extra_content_parts = []
-        async with aiohttp.ClientSession() as session:
-            for attachment in message.attachments:
-                if attachment.size > self.max_attachment_bridge:
-                    extra_content_parts.append(
-                        f"{attachment.url} (File too big for {self.connection_id})"
-                    )
-                    continue
-                if attachment.data is not None:
-                    data = attachment.data
-                else:
-                    logger.info(
-                        f"Downloading {attachment.filename} from "
-                        f"{message.room_id} on {message.connection_id}"
-                    )
-                    async with session.get(attachment.url) as resp:
-                        data = await resp.read()
-                logger.info(
-                    f"Uploading {attachment.filename} to "
-                    f"{room_id} on {self.connection_id}"
-                )
-                files.append(
-                    fluxer.File(io.BytesIO(data), filename=attachment.filename)
-                )
+        file_blobs, extra_content_parts = await prepare_attachment_bytes(
+            room_id, self.connection_id, self.max_attachment_bridge, message
+        )
+        files = self._build_fluxer_files(file_blobs)
 
         content = message.content or None
         if extra_content_parts:

@@ -3,7 +3,21 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Literal
 
-ChannelKind = Literal["text", "voice"]
+ChannelKind = Literal["text", "voice", "forum", "category"]
+
+
+@dataclass
+class EmojiPayload:
+    name: str
+    id: str | None = None
+    animated: bool = False
+    is_custom: bool = False
+
+    @property
+    def key(self) -> str:
+        if self.is_custom:
+            return f"custom:{self.name.casefold()}"
+        return f"unicode:{self.name}"
 
 
 @dataclass
@@ -59,6 +73,7 @@ class WebhookMessageReceived:
 class MessageDeleted:
     connection_id: str
     message_id: str
+    room_id: str = ""
 
 
 @dataclass
@@ -67,6 +82,7 @@ class MessageEdited:
     message_id: str
     content: str
     channel_mentions: dict[str, str] = field(default_factory=dict)
+    room_id: str = ""
 
 
 @dataclass
@@ -83,12 +99,42 @@ class ThreadCreated:
     parent_room_id: str
     newly_created: bool = False
     first_message: MessagePayload | None = None
+    starter_message_id: str | None = None
+    is_forum_post: bool = True
+    applied_tags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ThreadUpdated:
+    connection_id: str
+    thread_id: str
+    name: str | None = None
+    archived: bool | None = None
+    locked: bool | None = None
 
 
 @dataclass
 class ThreadDeleted:
     connection_id: str
     thread_id: str
+
+
+@dataclass
+class ReactionAdded:
+    connection_id: str
+    room_id: str
+    message_id: str
+    user_id: str
+    emoji: EmojiPayload
+
+
+@dataclass
+class ReactionRemoved:
+    connection_id: str
+    room_id: str
+    message_id: str
+    user_id: str
+    emoji: EmojiPayload
 
 
 @dataclass
@@ -128,6 +174,8 @@ class CreateThread:
     room_id: str
     name: str
     message: MessagePayload | None = None
+    starter_message_id: str | None = None
+    applied_tags: list[str] = field(default_factory=list)
 
 
 # Protocol -> Bridge
@@ -138,6 +186,28 @@ class CreateThreadResult:
     internal_id: str
     thread_id: str | None
     first_message_id: str | None = None
+
+
+@dataclass
+class UpdateThread:
+    thread_id: str
+    name: str | None = None
+    archived: bool | None = None
+    locked: bool | None = None
+
+
+@dataclass
+class AddReaction:
+    room_id: str
+    message_id: str
+    emoji: EmojiPayload
+
+
+@dataclass
+class RemoveReaction:
+    room_id: str
+    message_id: str
+    emoji: EmojiPayload
 
 
 @dataclass
@@ -171,6 +241,13 @@ class ChannelInfo:
     category: str | None = None
     guild: str | None = None
     kind: ChannelKind = "text"
+    guild_id: str | None = None
+    category_id: str | None = None
+    parent_id: str | None = None
+    topic: str | None = None
+    position: int | None = None
+    nsfw: bool = False
+    is_thread: bool = False
 
 
 # Bridge -> Protocol (request channel list)

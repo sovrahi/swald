@@ -73,6 +73,8 @@ async def execute_webhook(
     files: list[dict[str, Any]] | None = None,
     message_reference: dict[str, Any] | None = None,
     thread_id: int | str | None = None,
+    thread_name: str | None = None,
+    applied_tags: list[str] | None = None,
 ) -> dict[str, Any] | None:
     route = self._route(
         "POST",
@@ -93,6 +95,10 @@ async def execute_webhook(
         payload["avatar_url"] = avatar_url
     if message_reference is not None:
         payload["message_reference"] = message_reference
+    if thread_name is not None:
+        payload["thread_name"] = thread_name
+    if applied_tags:
+        payload["applied_tags"] = applied_tags
 
     params: dict[str, str] | None = None
     if wait or thread_id is not None:
@@ -143,6 +149,8 @@ async def webhook_send(
     wait: bool = False,
     message_reference: dict[str, Any] | None = None,
     thread_id: int | str | None = None,
+    thread_name: str | None = None,
+    applied_tags: list[str] | None = None,
 ) -> fluxer.Message | None:
     if not self._http:
         raise RuntimeError("Cannot send with webhook without HTTPClient")
@@ -165,6 +173,8 @@ async def webhook_send(
         files=file_list,
         message_reference=message_reference,
         thread_id=thread_id,
+        thread_name=thread_name,
+        applied_tags=applied_tags,
     )
 
     if data is not None:
@@ -229,12 +239,16 @@ def _make_dispatch(original):
                 channel._guild = self._guilds.get(channel.guild_id)
             self._channels[channel.id] = channel
             if event_name == "THREAD_CREATE":
+                newly_created = (
+                    bool(data["newly_created"])
+                    if "newly_created" in data
+                    else None
+                )
                 await self._fire(
-                    "on_thread_create", channel,
-                    bool(data.get("newly_created", False)),
+                    "on_thread_create", channel, newly_created,
                 )
             else:
-                await self._fire("on_thread_update", channel)
+                await self._fire("on_thread_update", channel, data)
             return
 
         if event_name == "THREAD_DELETE":

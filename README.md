@@ -72,11 +72,11 @@ Logs are printed to stdout by default. Enable file logging with `logToFile: true
 
 ## Threads and forums
 
-On **Discord** and **Fluxer**, threads and forum channels are supported as rooms:
+On **Discord**, **Fluxer**, and **Spacebar**, threads and forum channels are supported as rooms:
 
-- Threads (including forum posts) show up in channel listings and can be linked like regular channels.
-- When a **forum post** is created in a forum channel that belongs to a bridge, a matching post is created automatically on the other side and the two posts stay in sync (messages, replies).
-- Spacebar and Stoat do not support threads/forums yet; forum-related events are ignored there.
+- Forum channels and threads (including forum posts) are supported; forum channels can be linked like regular channels or via `autolink`.
+- When a **forum post** or a **text-channel thread** is created in a bridged channel, a matching post/thread is created automatically on the other side and stays in sync (messages, replies, edits, deletions, typing, reactions, renames, archive/lock).
+- Stoat does not support threads/forums yet; thread/forum events are ignored there.
 
 ## Commands
 

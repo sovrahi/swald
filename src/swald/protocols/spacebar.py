@@ -1,10 +1,8 @@
-import io
 import logging
 import re
 from multiprocessing import Queue
 from typing import Any
 
-import aiohttp
 import discord
 from discord.utils import MISSING
 
@@ -21,13 +19,18 @@ from swald.ipc import (
     UserPayload,
     WebhookMessageReceived,
 )
-from swald.patches.spacebar import SpacebarEndpoints, apply_compat_patch
 from swald.mentions import (
     extract_discord_mentions,
     resolve_discord_target_mentions,
     transform_outside_code,
 )
+from swald.patches.spacebar import SpacebarEndpoints, apply_compat_patch
 from swald.protocols.commands import CommandHandler
+from swald.protocols.helpers import (
+    PycordThreadAndReactionMixin,
+    build_discord_files,
+    prepare_attachment_bytes,
+)
 from swald.recent import RecentIds
 
 logger = logging.getLogger(__name__)
@@ -38,9 +41,10 @@ intents.message_content = True
 intents.members = True
 
 
-class SpacebarProtocol(CommandHandler):
+class SpacebarProtocol(PycordThreadAndReactionMixin, CommandHandler):
     PLATFORM_MAX_ATTACHMENT = 9 * 1024 * 1024 # TODO: this change between instances
     supports_voice = False
+    _require_nonempty_content = True
 
     def __init__(self, token: str, connection_id: str, to_bridge: Queue,
                  command_prefix: str = "!bridge ", max_attachment_bridge: int = 100 * 1024 * 1024,
@@ -69,7 +73,10 @@ class SpacebarProtocol(CommandHandler):
         self.bot.event(self.on_raw_message_edit)
         self.bot.event(self.on_typing)
         self.bot.event(self.on_thread_create)
+        self.bot.event(self.on_thread_update)
         self.bot.event(self.on_thread_delete)
+        self.bot.event(self.on_raw_reaction_add)
+        self.bot.event(self.on_raw_reaction_remove)
 
     async def on_ready(self):
         bot_id = self.bot.user.id
@@ -84,31 +91,92 @@ class SpacebarProtocol(CommandHandler):
     async def list_channels(self) -> list[ChannelInfo]:
         channels = []
         for guild in self.bot.guilds:
+            raw_gid = getattr(guild, "id", None)
+            guild_id = str(raw_gid) if raw_gid is not None else None
             for channel in guild.text_channels:
+                cat = getattr(channel, "category", None)
                 channels.append(ChannelInfo(
                     id=str(channel.id),
                     name=channel.name,
-                    category=channel.category.name if channel.category else None,
+                    category=cat.name if cat else None,
                     guild=guild.name,
+                    kind="text",
+                    guild_id=guild_id,
+                    category_id=str(cat.id) if getattr(cat, "id", None) else None,
+                    topic=getattr(channel, "topic", None),
+                    position=getattr(channel, "position", None),
+                    nsfw=bool(getattr(channel, "nsfw", False)),
+                ))
+            for channel in getattr(guild, "forum_channels", []) or []:
+                cat = getattr(channel, "category", None)
+                channels.append(ChannelInfo(
+                    id=str(channel.id),
+                    name=channel.name,
+                    category=cat.name if cat else None,
+                    guild=guild.name,
+                    kind="forum",
+                    guild_id=guild_id,
+                    category_id=str(cat.id) if getattr(cat, "id", None) else None,
+                    topic=getattr(channel, "topic", None),
+                    position=getattr(channel, "position", None),
+                    nsfw=bool(getattr(channel, "nsfw", False)),
                 ))
             # Spacebar voice is unsupported
-            # No Spacebar Support yet
+            threads = []
+            if hasattr(guild, "active_threads"):
+                try:
+                    threads = await guild.active_threads()
+                except discord.HTTPException:
+                    threads = getattr(guild, "threads", []) or []
+            else:
+                threads = getattr(guild, "threads", []) or []
+            for thread in threads:
+                parent = getattr(thread, "parent", None)
+                channels.append(ChannelInfo(
+                    id=str(thread.id),
+                    name=thread.name,
+                    category=parent.name if parent else None,
+                    guild=guild.name,
+                    kind="text",
+                    guild_id=guild_id,
+                    parent_id=str(parent.id) if getattr(parent, "id", None) else None,
+                    is_thread=True,
+                ))
         return channels
+
+    @staticmethod
+    def _channel_kind_for(channel) -> ChannelKind:
+        if isinstance(channel, discord.ForumChannel):
+            return "forum"
+        if isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
+            return "voice"
+        if isinstance(channel, discord.CategoryChannel):
+            return "category"
+        return "text"
 
     def _channel_kind(self, room_id: str) -> ChannelKind:
         try:
             channel = self.bot.get_channel(int(room_id))
         except ValueError:
             return "text"
-        if isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
-            return "voice"
-        return "text"
+        return self._channel_kind_for(channel)
 
     def _channel_exists(self, room_id: str) -> bool:
         try:
             return self.bot.get_channel(int(room_id)) is not None
         except ValueError:
             return False
+
+    async def _resolve_uncached_room(
+        self, room_id: str
+    ) -> tuple[str, ChannelKind] | None:
+        try:
+            channel = await self._resolve_channel(room_id)
+        except ValueError:
+            return None
+        if channel is None:
+            return None
+        return room_id, self._channel_kind_for(channel)
 
     async def _room_link_error(
         self, message, target_room_id: str | None = None
@@ -123,12 +191,6 @@ class SpacebarProtocol(CommandHandler):
                 channel = resolved
         if isinstance(channel, (discord.VoiceChannel, discord.StageChannel)):
             return "Voice channels cannot be bridged on Spacebar."
-        if isinstance(channel, discord.Thread):
-            return (
-                "Threads cannot be bridged: Swald don't support Spacebar yet"
-                f"Link a regular channel instead (`{self.command_prefix}create` "
-                "in a text channel)."
-            )
         return None
 
     async def _check_admin(self, message) -> bool:
@@ -210,6 +272,7 @@ class SpacebarProtocol(CommandHandler):
             message_id=str(message.id),
             content=parsed_content,
             channel_mentions=channel_mentions,
+            room_id=str(payload.channel_id),
         ))
 
     async def edit_message(self, room_id, message_id, content):
@@ -243,6 +306,7 @@ class SpacebarProtocol(CommandHandler):
         self.to_bridge.put(MessageDeleted(
             connection_id=self.connection_id,
             message_id=str(payload.message_id),
+            room_id=str(getattr(payload, "channel_id", "")),
         ))
 
     async def delete_message(self, room_id: str, message_id: str):
@@ -372,31 +436,10 @@ class SpacebarProtocol(CommandHandler):
                 await self._warn_webhook_perm(channel, e)
             raise
 
-        files = []
-        extra_content_parts = []
-        async with aiohttp.ClientSession() as session:
-            for attachment in message.attachments:
-                if attachment.size > self.max_attachment_bridge:
-                    extra_content_parts.append(
-                        f"{attachment.url} (File too big for {self.connection_id})"
-                    )
-                    continue
-                if attachment.data is not None:
-                    data = attachment.data
-                else:
-                    logger.info(
-                        f"Downloading {attachment.filename} from "
-                        f"{message.room_id} on {message.connection_id}"
-                    )
-                    async with session.get(attachment.url) as resp:
-                        data = await resp.read()
-                logger.info(
-                    f"Uploading {attachment.filename} to "
-                    f"{room_id} on {self.connection_id}"
-                )
-                files.append(
-                    discord.File(io.BytesIO(data), filename=attachment.filename)
-                )
+        file_blobs, extra_content_parts = await prepare_attachment_bytes(
+            room_id, self.connection_id, self.max_attachment_bridge, message
+        )
+        files = build_discord_files(file_blobs)
 
         content = message.content or None
         if extra_content_parts:
@@ -451,17 +494,6 @@ class SpacebarProtocol(CommandHandler):
                     f"[{self.connection_id}] Could not ping @everyone in {room_id}: {e}"
                 )
         return str(sent_message.id) if sent_message else None
-
-    async def on_thread_create(self, thread):
-        # No Spacebar support yet
-        pass
-
-    async def on_thread_delete(self, thread):
-        pass
-
-    async def create_thread(self, room_id: str, name: str, message):
-        # No Spacebar support yet
-        return None
 
     async def start(self):
         await self.bot.start(self.token)

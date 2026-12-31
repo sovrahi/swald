@@ -4,7 +4,6 @@ import re
 from multiprocessing import Queue
 from typing import Any
 
-import aiohttp
 import stoat
 from livekit import rtc
 from stoat import routes as stoat_routes
@@ -13,11 +12,14 @@ from swald.ipc import (
     AttachmentPayload,
     ChannelInfo,
     ChannelKind,
+    EmojiPayload,
     MessageDeleted,
     MessageEdited,
     MessagePayload,
     MessageReceived,
     MessageReferencePayload,
+    ReactionAdded,
+    ReactionRemoved,
     TypingReceived,
     UserPayload,
     WebhookMessageReceived,
@@ -29,6 +31,10 @@ from swald.mentions import (
     transform_outside_code,
 )
 from swald.protocols.commands import CommandHandler
+from swald.protocols.helpers import (
+    find_custom_emoji_by_name,
+    prepare_attachment_bytes,
+)
 from swald.protocols.livekit_voice import LiveKitVoiceConnection
 from swald.protocols.voice import VoiceAdapter
 from swald.recent import RecentIds
@@ -97,6 +103,8 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
         self.bot.on(stoat.MessageCreateEvent)(self._on_message_create)
         self.bot.on(stoat.MessageUpdateEvent)(self._on_message_update)
         self.bot.on(stoat.MessageDeleteEvent)(self._on_message_delete)
+        self.bot.on(stoat.MessageReactEvent)(self._on_message_react)
+        self.bot.on(stoat.MessageUnreactEvent)(self._on_message_unreact)
         self.bot.on(stoat.ChannelStartTypingEvent)(self._on_typing_start)
         self.bot.on(stoat.VoiceChannelJoinEvent)(self._on_voice_join)
         self.bot.on(stoat.VoiceChannelLeaveEvent)(self._on_voice_leave)
@@ -625,6 +633,7 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
             message_id=str(message.id),
             content=parsed_content,
             channel_mentions=channel_mentions,
+            room_id=str(getattr(message, "channel_id", "")),
         ))
 
     async def edit_message(self, room_id, message_id, content):
@@ -648,7 +657,135 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
         self.to_bridge.put(MessageDeleted(
             connection_id=self.connection_id,
             message_id=str(event.message_id),
+            room_id=str(getattr(event, "channel_id", "")),
         ))
+
+    async def _stoat_emoji_to_payload(self, raw_emoji: str) -> EmojiPayload:
+        if re.fullmatch(r"[0-9A-Z]{26}", raw_emoji):
+            emoji = (
+                self.bot.get_emoji(raw_emoji)
+                if hasattr(self.bot, "get_emoji")
+                else None
+            )
+            if emoji is None and hasattr(self.bot, "fetch_emoji"):
+                try:
+                    emoji = await self.bot.fetch_emoji(raw_emoji)
+                except stoat.HTTPException:
+                    emoji = None
+            name = getattr(emoji, "name", None) or raw_emoji
+            return EmojiPayload(
+                name=name,
+                id=raw_emoji,
+                animated=bool(getattr(emoji, "animated", False)),
+                is_custom=True,
+            )
+        return EmojiPayload(name=raw_emoji, is_custom=False)
+
+    async def _on_message_react(self, event: stoat.MessageReactEvent):
+        user_id = str(event.user_id)
+        if self.bot.user is not None and user_id == str(self.bot.user.id):
+            return
+        emoji = await self._stoat_emoji_to_payload(str(event.emoji))
+        if not emoji.name:
+            return
+        self.to_bridge.put(ReactionAdded(
+            connection_id=self.connection_id,
+            room_id=str(event.channel_id),
+            message_id=str(event.message_id),
+            user_id=user_id,
+            emoji=emoji,
+        ))
+
+    async def _on_message_unreact(self, event: stoat.MessageUnreactEvent):
+        user_id = str(event.user_id)
+        if self.bot.user is not None and user_id == str(self.bot.user.id):
+            return
+        emoji = await self._stoat_emoji_to_payload(str(event.emoji))
+        if not emoji.name:
+            return
+        self.to_bridge.put(ReactionRemoved(
+            connection_id=self.connection_id,
+            room_id=str(event.channel_id),
+            message_id=str(event.message_id),
+            user_id=user_id,
+            emoji=emoji,
+        ))
+
+    async def _resolve_stoat_emoji(
+        self, emoji: EmojiPayload, room_id: str
+    ) -> str | None:
+        if not emoji.is_custom:
+            return emoji.name
+        channel = (
+            self.bot.channels.get(room_id)
+            if hasattr(self.bot, "channels")
+            else None
+        )
+        server = None
+        if channel is not None:
+            try:
+                server = getattr(channel, "server", None)
+            except stoat.NoData:
+                server = None
+        sources: list[Any] = []
+        if server is not None:
+            sources.append(getattr(server, "emojis", None) or ())
+        if hasattr(self.bot, "emojis"):
+            raw_emojis = self.bot.emojis
+            sources.append(
+                raw_emojis.values() if isinstance(raw_emojis, dict) else raw_emojis
+            )
+        found = find_custom_emoji_by_name(emoji.name, *sources)
+        if found is not None:
+            return str(found.id)
+        if server is not None and hasattr(server, "fetch_emojis"):
+            try:
+                fetched = await server.fetch_emojis()
+            except stoat.HTTPException as e:
+                logger.debug(
+                    f"[{self.connection_id}] Could not fetch server emojis for {room_id}: {e}"
+                )
+                return None
+            found = find_custom_emoji_by_name(emoji.name, fetched)
+            if found is not None:
+                return str(found.id)
+        return None
+
+    async def add_reaction(self, room_id: str, message_id: str, emoji: EmojiPayload):
+        stoat_emoji = await self._resolve_stoat_emoji(emoji, room_id)
+        if not stoat_emoji:
+            return
+        try:
+            await self.bot.http.add_reaction_to_message(
+                str(room_id), str(message_id), stoat_emoji
+            )
+        except stoat.Forbidden as e:
+            channel = self.bot.channels.get(room_id)
+            if channel is not None:
+                await self._warn_perm(
+                    channel, "React", "bridge message reactions", e
+                )
+        except stoat.HTTPException as e:
+            if getattr(e, "type", None) == "MissingPermission":
+                channel = self.bot.channels.get(room_id)
+                if channel is not None:
+                    await self._warn_perm(
+                        channel, "React", "bridge message reactions", e
+                    )
+            else:
+                logger.debug(f"[{self.connection_id}] Could not add reaction {emoji.name}: {e}")
+
+    async def remove_reaction(self, room_id: str, message_id: str, emoji: EmojiPayload):
+        stoat_emoji = await self._resolve_stoat_emoji(emoji, room_id)
+        if not stoat_emoji:
+            return
+        bot_id = str(self.bot.user.id) if self.bot.user is not None else None
+        try:
+            await self.bot.http.remove_reactions_from_message(
+                str(room_id), str(message_id), stoat_emoji, user=bot_id
+            )
+        except stoat.HTTPException as e:
+            logger.debug(f"[{self.connection_id}] Could not remove reaction {emoji.name}: {e}")
 
     async def delete_message(self, room_id: str, message_id: str):
         try:
@@ -752,30 +889,9 @@ class StoatProtocol(CommandHandler, VoiceAdapter):
     async def send_message(self, room_id: str, message, reply_to: str | None = None) -> str | None:
         channel = await self.bot.fetch_channel(room_id)
 
-        attachments = []
-        extra_content_parts = []
-        async with aiohttp.ClientSession() as session:
-            for attachment in message.attachments:
-                if (self.max_attachment_bridge
-                        and attachment.size > self.max_attachment_bridge):
-                    extra_content_parts.append(
-                        f"{attachment.url} (File too big for {self.connection_id})"
-                    )
-                    continue
-                if attachment.data is not None:
-                    data = attachment.data
-                else:
-                    logger.info(
-                        f"Downloading {attachment.filename} from "
-                        f"{message.room_id} on {message.connection_id}"
-                    )
-                    async with session.get(attachment.url) as resp:
-                        data = await resp.read()
-                logger.info(
-                    f"Uploading {attachment.filename} to "
-                    f"{room_id} on {self.connection_id}"
-                )
-                attachments.append((attachment.filename, data))
+        attachments, extra_content_parts = await prepare_attachment_bytes(
+            room_id, self.connection_id, self.max_attachment_bridge, message
+        )
 
         content = message.content or None
         if extra_content_parts:

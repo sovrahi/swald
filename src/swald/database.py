@@ -8,7 +8,10 @@ logger = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS bridges (
-    id TEXT PRIMARY KEY
+    id TEXT PRIMARY KEY,
+    parent_bridge_id TEXT,
+    kind TEXT NOT NULL DEFAULT 'channel',
+    sync_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS bridge_rooms (
@@ -25,6 +28,8 @@ CREATE TABLE IF NOT EXISTS message_links (
     bridge_id TEXT NOT NULL,
     linked_connection_id TEXT NOT NULL,
     linked_message_id TEXT NOT NULL,
+    room_id TEXT NOT NULL DEFAULT '',
+    linked_room_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (connection_id, message_id, bridge_id, linked_connection_id, linked_message_id)
 );
 
@@ -42,6 +47,32 @@ CREATE TABLE IF NOT EXISTS thread_links (
 
 CREATE INDEX IF NOT EXISTS idx_thread_links_source
     ON thread_links(connection_id, thread_id);
+
+CREATE TABLE IF NOT EXISTS bridged_reactions (
+    bridge_id TEXT NOT NULL,
+    source_connection_id TEXT NOT NULL,
+    source_message_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    emoji_key TEXT NOT NULL,
+    target_connection_id TEXT NOT NULL,
+    target_room_id TEXT NOT NULL,
+    target_message_id TEXT NOT NULL,
+    PRIMARY KEY (
+        bridge_id,
+        source_connection_id,
+        source_message_id,
+        user_id,
+        emoji_key,
+        target_connection_id,
+        target_message_id
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_bridged_reactions_target
+    ON bridged_reactions(target_connection_id, target_message_id, emoji_key);
+
+CREATE INDEX IF NOT EXISTS idx_bridged_reactions_source
+    ON bridged_reactions(source_connection_id, source_message_id, user_id, emoji_key);
 
 CREATE TABLE IF NOT EXISTS traversed_bridges (
     connection_id TEXT NOT NULL,
@@ -77,6 +108,11 @@ class SQLiteBackend:
         await self._migrate()
         await self.db.commit()
 
+    async def _table_columns(self, table: str) -> set[str]:
+        cursor = await self.db.execute(f"PRAGMA table_info({table})")
+        rows = await cursor.fetchall()
+        return {row[1] for row in rows}
+
     async def _table_pk_columns(self, table: str) -> list[str]:
         cursor = await self.db.execute(f"PRAGMA table_info({table})")
         rows = await cursor.fetchall()
@@ -85,6 +121,21 @@ class SQLiteBackend:
         return [name for _, name in pks]
 
     async def _migrate(self) -> None:
+        column_additions = [
+            ("bridges", "parent_bridge_id", "TEXT"),
+            ("bridges", "kind", "TEXT NOT NULL DEFAULT 'channel'"),
+            ("bridges", "sync_id", "TEXT"),
+            ("message_links", "room_id", "TEXT NOT NULL DEFAULT ''"),
+            ("message_links", "linked_room_id", "TEXT NOT NULL DEFAULT ''"),
+        ]
+        for table, column, col_def in column_additions:
+            existing_cols = await self._table_columns(table)
+            if column not in existing_cols:
+                logger.info("Adding SQLite column %s.%s", table, column)
+                await self.db.execute(
+                    f"ALTER TABLE {table} ADD COLUMN {column} {col_def}"
+                )
+
         migrations = [
             (
                 "bridge_rooms",
@@ -116,9 +167,11 @@ class SQLiteBackend:
                     "bridge_id TEXT NOT NULL, "
                     "linked_connection_id TEXT NOT NULL, "
                     "linked_message_id TEXT NOT NULL, "
+                    "room_id TEXT NOT NULL DEFAULT '', "
+                    "linked_room_id TEXT NOT NULL DEFAULT '', "
                     "PRIMARY KEY (connection_id, message_id, bridge_id, linked_connection_id, linked_message_id))"
                 ),
-                "connection_id, message_id, bridge_id, linked_connection_id, linked_message_id",
+                "connection_id, message_id, bridge_id, linked_connection_id, linked_message_id, room_id, linked_room_id",
                 (
                     "CREATE INDEX IF NOT EXISTS idx_message_links_source "
                     "ON message_links(connection_id, message_id)"
@@ -281,6 +334,16 @@ class PostgresBackend:
         raise RuntimeError("Failed to connect to PostgreSQL after all retries")
 
     async def _migrate(self) -> None:
+        column_additions = [
+            "ALTER TABLE bridges ADD COLUMN IF NOT EXISTS parent_bridge_id TEXT",
+            "ALTER TABLE bridges ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'channel'",
+            "ALTER TABLE bridges ADD COLUMN IF NOT EXISTS sync_id TEXT",
+            "ALTER TABLE message_links ADD COLUMN IF NOT EXISTS room_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE message_links ADD COLUMN IF NOT EXISTS linked_room_id TEXT NOT NULL DEFAULT ''",
+        ]
+        for stmt in column_additions:
+            await self.db.execute(stmt)
+
         migrations = [
             ("bridge_rooms", ["bridge_id", "connection_id", "room_id"]),
             (
@@ -434,7 +497,59 @@ class Database:
 
     async def connect(self):
         await self.backend.connect()
+        await self._migrate_thread_links_to_child_bridges()
         logger.info("Database initialized")
+
+    async def _migrate_thread_links_to_child_bridges(self) -> None:
+        rows = await self.backend.fetchall(
+            "SELECT bridge_id, connection_id, thread_id, "
+            "linked_connection_id, linked_thread_id FROM thread_links"
+        )
+        if not rows:
+            return
+        import uuid
+
+        by_parent: dict[str, dict[tuple[str, str], set[tuple[str, str]]]] = {}
+        for parent_bid, c1, t1, c2, t2 in rows:
+            adj = by_parent.setdefault(parent_bid, {})
+            n1 = (c1, t1)
+            n2 = (c2, t2)
+            adj.setdefault(n1, set()).add(n2)
+            adj.setdefault(n2, set()).add(n1)
+
+        async with self.transaction():
+            for parent_bid, adj in by_parent.items():
+                visited: set[tuple[str, str]] = set()
+                for node in adj:
+                    if node in visited:
+                        continue
+                    comp: list[tuple[str, str]] = []
+                    stack = [node]
+                    visited.add(node)
+                    while stack:
+                        cur = stack.pop()
+                        comp.append(cur)
+                        for nxt in adj.get(cur, ()):
+                            if nxt not in visited:
+                                visited.add(nxt)
+                                stack.append(nxt)
+                    existing_bid = None
+                    for cid, tid in comp:
+                        existing = await self.get_thread_bridge(cid, tid)
+                        if existing:
+                            existing_bid = existing
+                            break
+                    if not existing_bid:
+                        existing_bid = f"th-{uuid.uuid4().hex[:8]}"
+                        await self.backend.execute(
+                            "INSERT INTO bridges (id, parent_bridge_id, kind) "
+                            "VALUES ($1, $2, $3)",
+                            (existing_bid, parent_bid, "thread"),
+                        )
+                    for cid, tid in comp:
+                        await self.add_room_to_bridge(existing_bid, cid, tid)
+            await self.backend.execute("DELETE FROM thread_links")
+        logger.info("Migrated %d legacy thread_links row(s) to child thread bridges", len(rows))
 
     async def close(self):
         await self.backend.close()
@@ -528,7 +643,8 @@ class Database:
         self, connection_id: str, message_id: str
     ) -> list[dict[str, Any]]:
         rows = await self.backend.fetchall(
-            "SELECT bridge_id, linked_connection_id, linked_message_id "
+            "SELECT bridge_id, linked_connection_id, linked_message_id, "
+            "room_id, linked_room_id "
             "FROM message_links "
             "WHERE connection_id = $1 AND message_id = $2",
             (connection_id, message_id),
@@ -538,6 +654,8 @@ class Database:
                 "bridge_id": row[0],
                 "linked_connection_id": row[1],
                 "linked_message_id": row[2],
+                "room_id": row[3] or "",
+                "linked_room_id": row[4] or "",
             }
             for row in rows
         ]
@@ -549,17 +667,38 @@ class Database:
         bridge_id: str,
         linked_connection_id: str,
         linked_message_id: str,
+        room_id: str = "",
+        linked_room_id: str = "",
     ):
         sql = self.backend.insert_ignore(
             "message_links",
-            ["connection_id", "message_id", "bridge_id",
-             "linked_connection_id", "linked_message_id"],
-            (connection_id, message_id, bridge_id,
-             linked_connection_id, linked_message_id),
+            [
+                "connection_id",
+                "message_id",
+                "bridge_id",
+                "linked_connection_id",
+                "linked_message_id",
+                "room_id",
+                "linked_room_id",
+            ],
+            (
+                connection_id,
+                message_id,
+                bridge_id,
+                linked_connection_id,
+                linked_message_id,
+                room_id,
+                linked_room_id,
+            ),
         )
         await self.backend.execute(sql, (
-            connection_id, message_id, bridge_id,
-            linked_connection_id, linked_message_id,
+            connection_id,
+            message_id,
+            bridge_id,
+            linked_connection_id,
+            linked_message_id,
+            room_id,
+            linked_room_id,
         ))
 
     async def remove_message_links(self, connection_id: str, message_id: str):
@@ -630,15 +769,27 @@ class Database:
         bridge_id: str,
         target_connection_id: str,
         target_message_id: str,
+        source_room_id: str = "",
+        target_room_id: str = "",
     ):
         async with self.transaction():
             await self.add_message_link(
-                source_connection_id, source_message_id, bridge_id,
-                target_connection_id, target_message_id,
+                source_connection_id,
+                source_message_id,
+                bridge_id,
+                target_connection_id,
+                target_message_id,
+                room_id=source_room_id,
+                linked_room_id=target_room_id,
             )
             await self.add_message_link(
-                target_connection_id, target_message_id, bridge_id,
-                source_connection_id, source_message_id,
+                target_connection_id,
+                target_message_id,
+                bridge_id,
+                source_connection_id,
+                source_message_id,
+                room_id=target_room_id,
+                linked_room_id=source_room_id,
             )
             await self.mark_traversed(source_connection_id, source_message_id, bridge_id)
 
@@ -652,6 +803,7 @@ class Database:
         async with self.transaction():
             await self.remove_message_links(connection_id, message_id)
             await self.remove_traversed_bridges(connection_id, message_id)
+            await self.remove_reactions_for_message(connection_id, message_id)
             for link in links:
                 await self.remove_specific_link(
                     link["linked_connection_id"],
@@ -661,6 +813,175 @@ class Database:
                 )
 
         return links
+
+    async def add_bridged_reaction(
+        self,
+        bridge_id: str,
+        source_connection_id: str,
+        source_message_id: str,
+        user_id: str,
+        emoji_key: str,
+        target_connection_id: str,
+        target_room_id: str,
+        target_message_id: str,
+    ) -> bool:
+        """Record a remote user's reaction on a target message.
+
+        Returns True if the target previously had 0 remote reactions for this
+        emoji (meaning the bot should add its reaction now btw).
+        """
+        async with self.transaction():
+            before_row = await self.backend.fetchone(
+                "SELECT COUNT(*) FROM bridged_reactions "
+                "WHERE target_connection_id = $1 AND target_message_id = $2 "
+                "AND emoji_key = $3",
+                (target_connection_id, target_message_id, emoji_key),
+            )
+            before_count = int(before_row[0]) if before_row else 0
+            sql = self.backend.insert_ignore(
+                "bridged_reactions",
+                [
+                    "bridge_id",
+                    "source_connection_id",
+                    "source_message_id",
+                    "user_id",
+                    "emoji_key",
+                    "target_connection_id",
+                    "target_room_id",
+                    "target_message_id",
+                ],
+                (
+                    bridge_id,
+                    source_connection_id,
+                    source_message_id,
+                    user_id,
+                    emoji_key,
+                    target_connection_id,
+                    target_room_id,
+                    target_message_id,
+                ),
+            )
+            await self.backend.execute(
+                sql,
+                (
+                    bridge_id,
+                    source_connection_id,
+                    source_message_id,
+                    user_id,
+                    emoji_key,
+                    target_connection_id,
+                    target_room_id,
+                    target_message_id,
+                ),
+            )
+            return before_count == 0
+
+    async def remove_bridged_reaction(
+        self,
+        source_connection_id: str,
+        source_message_id: str,
+        user_id: str,
+        emoji_key: str,
+    ) -> list[tuple[str, str, str]]:
+        """Remove a remote user's reaction records.
+
+        Returns the list of (target_connection_id, target_room_id, target_message_id)
+        tuples whose remaining reaction count for this emoji dropped to 0.
+        """
+        async with self.transaction():
+            rows = await self.backend.fetchall(
+                "SELECT target_connection_id, target_room_id, target_message_id "
+                "FROM bridged_reactions "
+                "WHERE source_connection_id = $1 AND source_message_id = $2 "
+                "AND user_id = $3 AND emoji_key = $4",
+                (source_connection_id, source_message_id, user_id, emoji_key),
+            )
+            if not rows:
+                return []
+            await self.backend.execute(
+                "DELETE FROM bridged_reactions "
+                "WHERE source_connection_id = $1 AND source_message_id = $2 "
+                "AND user_id = $3 AND emoji_key = $4",
+                (source_connection_id, source_message_id, user_id, emoji_key),
+            )
+            to_remove: list[tuple[str, str, str]] = []
+            seen: set[tuple[str, str]] = set()
+            for target_conn, target_room, target_msg in rows:
+                key = (target_conn, target_msg)
+                if key in seen:
+                    continue
+                seen.add(key)
+                rem_row = await self.backend.fetchone(
+                    "SELECT COUNT(*) FROM bridged_reactions "
+                    "WHERE target_connection_id = $1 AND target_message_id = $2 "
+                    "AND emoji_key = $3",
+                    (target_conn, target_msg, emoji_key),
+                )
+                if (int(rem_row[0]) if rem_row else 0) == 0:
+                    to_remove.append((target_conn, target_room, target_msg))
+            return to_remove
+
+    async def remove_reactions_for_message(
+        self, connection_id: str, message_id: str
+    ) -> None:
+        await self.backend.execute(
+            "DELETE FROM bridged_reactions "
+            "WHERE (source_connection_id = $1 AND source_message_id = $2) "
+            "OR (target_connection_id = $1 AND target_message_id = $2)",
+            (connection_id, message_id),
+        )
+
+    async def create_thread_bridge(
+        self,
+        thread_bridge_id: str,
+        parent_bridge_id: str,
+        rooms: list[tuple[str, str]],
+    ) -> None:
+        async with self.transaction():
+            sql = self.backend.insert_ignore(
+                "bridges",
+                ["id", "parent_bridge_id", "kind"],
+                (thread_bridge_id, parent_bridge_id, "thread"),
+            )
+            await self.backend.execute(
+                sql, (thread_bridge_id, parent_bridge_id, "thread")
+            )
+            for conn_id, thread_id in rooms:
+                await self.add_room_to_bridge(thread_bridge_id, conn_id, thread_id)
+
+    async def get_bridge_meta(self, bridge_id: str) -> dict[str, Any] | None:
+        row = await self.backend.fetchone(
+            "SELECT id, parent_bridge_id, kind, sync_id "
+            "FROM bridges WHERE id = $1",
+            (bridge_id,),
+        )
+        if not row:
+            return None
+        return {
+            "id": row[0],
+            "parent_bridge_id": row[1],
+            "kind": row[2] or "channel",
+            "sync_id": row[3],
+        }
+
+    async def get_thread_bridge(
+        self, connection_id: str, thread_id: str
+    ) -> str | None:
+        row = await self.backend.fetchone(
+            "SELECT b.id FROM bridges b "
+            "JOIN bridge_rooms br ON b.id = br.bridge_id "
+            "WHERE b.kind = 'thread' "
+            "AND br.connection_id = $1 AND br.room_id = $2 LIMIT 1",
+            (connection_id, thread_id),
+        )
+        return row[0] if row else None
+
+    async def get_child_bridges(self, parent_bridge_id: str) -> list[str]:
+        rows = await self.backend.fetchall(
+            "SELECT id FROM bridges WHERE parent_bridge_id = $1",
+            (parent_bridge_id,),
+        )
+        return [row[0] for row in rows]
 
     async def add_thread_link(
         self,

@@ -9,6 +9,7 @@ from typing import Any
 
 from swald.mentions import neutralize_everyone
 from swald.ipc import (
+    AddReaction,
     ChannelKind,
     ChannelsList,
     CommandRequest,
@@ -19,9 +20,11 @@ from swald.ipc import (
     EditMessage,
     ListChannels,
     MessagePayload,
+    RemoveReaction,
     SendMessage,
     SendMessageResult,
     SendTyping,
+    UpdateThread,
     VoiceAudioFrame,
     VoiceJoin,
     VoiceLeave,
@@ -210,10 +213,25 @@ async def _listen_bridge(
                 thread_id = None
                 first_message_id = None
                 if creator is not None:
-                    result = await creator(
-                        item.room_id, item.name,
-                        _payload_to_message(item.message) if item.message else None,
+                    msg_obj = (
+                        _payload_to_message(item.message)
+                        if item.message
+                        else None
                     )
+                    try:
+                        result = await creator(
+                            item.room_id,
+                            item.name,
+                            msg_obj,
+                            starter_message_id=item.starter_message_id,
+                            applied_tags=item.applied_tags,
+                        )
+                    except TypeError:
+                        result = await creator(
+                            item.room_id,
+                            item.name,
+                            msg_obj,
+                        )
                     if result:
                         thread_id, first_message_id = result
                 else:
@@ -229,6 +247,26 @@ async def _listen_bridge(
                         str(first_message_id) if first_message_id else None
                     ),
                 ))
+
+            elif isinstance(item, UpdateThread):
+                updater = getattr(protocol, "update_thread", None)
+                if updater is not None:
+                    await updater(
+                        item.thread_id,
+                        name=item.name,
+                        archived=item.archived,
+                        locked=item.locked,
+                    )
+
+            elif isinstance(item, AddReaction):
+                adder = getattr(protocol, "add_reaction", None)
+                if adder is not None:
+                    await adder(item.room_id, item.message_id, item.emoji)
+
+            elif isinstance(item, RemoveReaction):
+                remover = getattr(protocol, "remove_reaction", None)
+                if remover is not None:
+                    await remover(item.room_id, item.message_id, item.emoji)
 
             elif isinstance(item, ListChannels):
                 channels = await protocol.list_channels()

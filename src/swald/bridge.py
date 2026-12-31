@@ -11,6 +11,7 @@ import uuid
 from swald.database import Database
 from swald.mentions import replace_channel_mentions
 from swald.ipc import (
+    AddReaction,
     AttachmentPayload,
     ChannelInfo,
     ChannelKind,
@@ -26,12 +27,17 @@ from swald.ipc import (
     MessageEdited,
     MessagePayload,
     MessageReceived,
+    ReactionAdded,
+    ReactionRemoved,
+    RemoveReaction,
     SendMessage,
     SendMessageResult,
     SendTyping,
     ThreadCreated,
     ThreadDeleted,
+    ThreadUpdated,
     TypingReceived,
+    UpdateThread,
     UserPayload,
     VoiceAudioFrame,
     VoiceJoin,
@@ -78,6 +84,14 @@ class Bridge:
         self._OWN_THREAD_TTL = 3600
         self._recent_thread_creates: dict[tuple[str, str, str], float] = {}
         self._RECENT_CREATE_TTL = 120
+        self._in_flight_threads: dict[tuple[str, str], asyncio.Event] = {}
+        self._in_flight_wait_timeout: float = 25.0
+        self._pending_thread_messages: dict[tuple[str, str], list[MessageReceived]] = {}
+        self._MAX_PENDING_THREAD_MESSAGES = 50
+        self._recent_thread_updates: dict[
+            tuple[str, str], list[tuple[str | None, bool | None, bool | None, float]]
+        ] = {}
+        self._THREAD_UPDATE_ECHO_TTL = 10.0
         self._room_kinds: dict[tuple[str, str], ChannelKind] = {}
         self._room_guilds: dict[tuple[str, str], str | None] = {}
         self._bridge_kinds: dict[str, ChannelKind] = {}
@@ -105,10 +119,14 @@ class Bridge:
             and created_at >= time.monotonic() - self._OWN_THREAD_TTL
         )
 
+    @staticmethod
+    def _normalize_thread_name(name: str) -> str:
+        return (name or "")[:100].casefold()
+
     def _is_pending_own_create(
         self, connection_id: str, room_id: str, name: str
     ) -> bool:
-        key = (connection_id, room_id, name.casefold())
+        key = (connection_id, room_id, self._normalize_thread_name(name))
         deadline = self._recent_thread_creates.get(key)
         if deadline is None:
             return False
@@ -155,8 +173,14 @@ class Bridge:
             self._resolve_list_channels(event)
         elif isinstance(event, ThreadCreated):
             await self._on_thread_created(event)
+        elif isinstance(event, ThreadUpdated):
+            await self._on_thread_updated(event)
         elif isinstance(event, ThreadDeleted):
             await self._on_thread_deleted(event)
+        elif isinstance(event, ReactionAdded):
+            await self._on_reaction_added(event)
+        elif isinstance(event, ReactionRemoved):
+            await self._on_reaction_removed(event)
         elif isinstance(event, WebhookMessageReceived):
             await self._on_webhook_message(event)
         elif isinstance(event, MessageReceived):
@@ -234,6 +258,8 @@ class Bridge:
                 pending["bridge_id"],
                 pending["target_connection_id"],
                 msg.id,
+                source_room_id=pending.get("source_room_id", ""),
+                target_room_id=pending["target_room_id"],
             )
             continue
 
@@ -267,7 +293,7 @@ class Bridge:
 
         if self._is_own_thread(event.connection_id, event.thread_id):
             logger.info(
-                f"[{event.connection_id}] Ignoring forum post we created: "
+                f"[{event.connection_id}] Ignoring thread we created: "
                 f"{event.thread_id}"
             )
             return
@@ -277,133 +303,343 @@ class Bridge:
         ):
             self._remember_own_thread(event.connection_id, event.thread_id)
             logger.info(
-                f"[{event.connection_id}] Ignoring echo of in-flight forum "
-                f"post we are creating: {event.name} ({event.thread_id})"
+                f"[{event.connection_id}] Ignoring echo of in-flight thread "
+                f"we are creating: {event.name} ({event.thread_id})"
             )
             return
 
-        if await self.database.get_thread_links(
+        if await self.database.get_thread_bridge(
             event.connection_id, event.thread_id
         ):
             logger.info(
-                f"[{event.connection_id}] Forum post {event.thread_id} is "
-                "already linked, ignoring"
+                f"[{event.connection_id}] Thread {event.thread_id} is "
+                "already bridged, ignoring"
             )
             return
-
-        logger.info(
-            f"[{event.connection_id}] New forum post: {event.name} "
-            f"({event.thread_id}) in {event.parent_room_id}"
-        )
-
-        if event.first_message and event.first_message.attachments:
-            await self._download_attachments(event.first_message.attachments)
 
         matching_bridges = await self.database.get_matching_bridges(
             event.connection_id, event.parent_room_id
         )
+        if not matching_bridges:
+            return
 
-        for bridge_id in matching_bridges:
-            rooms = await self.database.get_bridge_rooms(bridge_id)
+        thread_key = (event.connection_id, event.thread_id)
+        if thread_key in self._in_flight_threads:
+            return
+        ready_event = asyncio.Event()
+        self._in_flight_threads[thread_key] = ready_event
 
-            for target_conn_id, target_room_id in rooms:
-                if (target_conn_id, target_room_id) == (
-                    event.connection_id, event.parent_room_id
-                ):
-                    continue
+        try:
+            logger.info(
+                f"[{event.connection_id}] New thread: {event.name} "
+                f"({event.thread_id}) in {event.parent_room_id}"
+            )
 
-                queue = self._from_queue(target_conn_id)
-                if not queue:
-                    logger.warning(
-                        f"[bridge] No from_queue for connection_id={target_conn_id}"
-                    )
-                    continue
+            if event.first_message and event.first_message.attachments:
+                await self._download_attachments(event.first_message.attachments)
 
-                self._send_counter += 1
-                request_id = self._send_counter
-                internal_id = uuid.uuid4().hex[:8]
-                loop = asyncio.get_event_loop()
-                future = loop.create_future()
-                self._pending_creates[request_id] = future
+            for bridge_id in matching_bridges:
+                rooms = await self.database.get_bridge_rooms(bridge_id)
+                created_threads: list[tuple[str, str, str | None]] = []
 
-                create_key = (
-                    target_conn_id, target_room_id, event.name.casefold()
-                )
-                self._recent_thread_creates[create_key] = (
-                    time.monotonic() + self._RECENT_CREATE_TTL
-                )
-                if len(self._recent_thread_creates) > 1000:
-                    now = time.monotonic()
-                    self._recent_thread_creates = {
-                        key: deadline
-                        for key, deadline in self._recent_thread_creates.items()
-                        if deadline >= now
-                    }
+                for target_conn_id, target_room_id in rooms:
+                    if (target_conn_id, target_room_id) == (
+                        event.connection_id, event.parent_room_id
+                    ):
+                        continue
 
-                queue.put(CreateThread(
-                    request_id=request_id,
-                    internal_id=internal_id,
-                    room_id=target_room_id,
-                    name=event.name,
-                    message=event.first_message,
-                ))
+                    queue = self._from_queue(target_conn_id)
+                    if not queue:
+                        logger.warning(
+                            f"[bridge] No from_queue for connection_id={target_conn_id}"
+                        )
+                        continue
 
-                try:
-                    thread_id, first_message_id = await asyncio.wait_for(
-                        future, timeout=20
-                    )
-                except TimeoutError:
-                    self._pending_creates.pop(request_id, None)
-                    self._recent_thread_creates.pop(create_key, None)
-                    logger.warning(
-                        f"[bridge] CreateThread {internal_id} "
-                        f"{event.connection_id}:{event.parent_room_id} -> "
-                        f"{target_conn_id}:{target_room_id}, Timeout"
-                    )
-                    continue
+                    target_starter_msg_id = None
+                    if event.starter_message_id and not event.is_forum_post:
+                        starter_links = await self.database.get_message_links(
+                            event.connection_id, event.starter_message_id
+                        )
+                        for sl in starter_links:
+                            if (
+                                sl["bridge_id"] == bridge_id
+                                and sl["linked_connection_id"] == target_conn_id
+                            ):
+                                target_starter_msg_id = sl["linked_message_id"]
+                                break
 
-                if not thread_id:
-                    self._recent_thread_creates.pop(create_key, None)
-                    logger.info(
-                        f"[bridge] CreateThread {internal_id} not supported "
-                        f"for {target_conn_id}:{target_room_id}"
-                    )
-                    continue
+                    target_first_msg = event.first_message
+                    if target_first_msg is not None:
+                        translated = await self._translate_channel_mentions(
+                            target_first_msg.content,
+                            event.connection_id,
+                            target_conn_id,
+                            getattr(target_first_msg, "channel_mentions", {}),
+                        )
+                        if translated != target_first_msg.content:
+                            target_first_msg = dataclasses.replace(
+                                target_first_msg, content=translated
+                            )
 
-                self._remember_own_thread(target_conn_id, thread_id)
+                    self._send_counter += 1
+                    request_id = self._send_counter
+                    internal_id = uuid.uuid4().hex[:8]
+                    loop = asyncio.get_event_loop()
+                    future = loop.create_future()
+                    self._pending_creates[request_id] = future
 
-                logger.info(
-                    f"[bridge] Linked forum post {internal_id} "
-                    f"{event.connection_id}:{event.thread_id} <-> "
-                    f"{target_conn_id}:{thread_id}"
-                )
-
-                await self.database.add_thread_link(
-                    event.connection_id, event.thread_id, bridge_id,
-                    target_conn_id, thread_id,
-                )
-                await self.database.add_thread_link(
-                    target_conn_id, thread_id, bridge_id,
-                    event.connection_id, event.thread_id,
-                )
-
-                # When the first message was embedded into the created post, link it and mark it traversed so it is not forwarded again
-                if event.first_message and first_message_id:
-                    await self.database.record_bridged_message(
-                        event.connection_id,
-                        event.first_message.id,
-                        bridge_id,
+                    create_key = (
                         target_conn_id,
-                        first_message_id,
+                        target_room_id,
+                        self._normalize_thread_name(event.name),
                     )
+                    self._recent_thread_creates[create_key] = (
+                        time.monotonic() + self._RECENT_CREATE_TTL
+                    )
+                    if len(self._recent_thread_creates) > 1000:
+                        now = time.monotonic()
+                        self._recent_thread_creates = {
+                            key: deadline
+                            for key, deadline in self._recent_thread_creates.items()
+                            if deadline >= now
+                        }
+
+                    queue.put(CreateThread(
+                        request_id=request_id,
+                        internal_id=internal_id,
+                        room_id=target_room_id,
+                        name=event.name,
+                        message=target_first_msg,
+                        starter_message_id=target_starter_msg_id,
+                        applied_tags=list(event.applied_tags),
+                    ))
+
+                    try:
+                        thread_id, first_message_id = await asyncio.wait_for(
+                            future, timeout=20
+                        )
+                    except TimeoutError:
+                        self._pending_creates.pop(request_id, None)
+                        self._recent_thread_creates.pop(create_key, None)
+                        logger.warning(
+                            f"[bridge] CreateThread {internal_id} "
+                            f"{event.connection_id}:{event.parent_room_id} -> "
+                            f"{target_conn_id}:{target_room_id}, Timeout"
+                        )
+                        continue
+
+                    self._recent_thread_creates.pop(create_key, None)
+
+                    if not thread_id:
+                        logger.info(
+                            f"[bridge] CreateThread {internal_id} not supported "
+                            f"for {target_conn_id}:{target_room_id}"
+                        )
+                        continue
+
+                    self._remember_own_thread(target_conn_id, thread_id)
+                    self._room_kinds[(target_conn_id, thread_id)] = "text"
+                    created_threads.append(
+                        (target_conn_id, thread_id, first_message_id)
+                    )
+                    logger.info(
+                        f"[bridge] Created mirror thread {internal_id} "
+                        f"{event.connection_id}:{event.thread_id} <-> "
+                        f"{target_conn_id}:{thread_id}"
+                    )
+
+                if not created_threads:
+                    continue
+
+                thread_bridge_id = f"th-{uuid.uuid4().hex[:8]}"
+                bridge_members = [(event.connection_id, event.thread_id)] + [
+                    (tc, tid) for tc, tid, _ in created_threads
+                ]
+                await self.database.create_thread_bridge(
+                    thread_bridge_id, bridge_id, bridge_members
+                )
+                self._room_kinds[(event.connection_id, event.thread_id)] = "text"
+                self._bridge_kinds[thread_bridge_id] = "text"
+
+                # Link embedded first messages (or send them if target didn't embed)
+                if event.first_message:
+                    linked_openers: list[tuple[str, str, str]] = [
+                        (event.connection_id, event.thread_id, event.first_message.id)
+                    ]
+                    for target_conn_id, tid, first_message_id in created_threads:
+                        target_mid = first_message_id
+                        if not target_mid:
+                            # Target created an empty thread without embedding the opener
+                            queue = self._from_queue(target_conn_id)
+                            if not queue:
+                                continue
+                            target_mid = await self._send_single_message(
+                                queue,
+                                event.connection_id,
+                                event.first_message,
+                                target_conn_id,
+                                tid,
+                                reply_to=None,
+                            )
+                        if target_mid:
+                            await self.database.record_bridged_message(
+                                event.connection_id,
+                                event.first_message.id,
+                                thread_bridge_id,
+                                target_conn_id,
+                                target_mid,
+                                source_room_id=event.thread_id,
+                                target_room_id=tid,
+                            )
+                            linked_openers.append((target_conn_id, tid, target_mid))
+                    # Link sibling target openers pairwise for 3+ way bridges
+                    for i in range(1, len(linked_openers)):
+                        c1, r1, m1 = linked_openers[i]
+                        for j in range(i + 1, len(linked_openers)):
+                            c2, r2, m2 = linked_openers[j]
+                            await self.database.add_message_link(
+                                c1, m1, thread_bridge_id, c2, m2,
+                                room_id=r1, linked_room_id=r2,
+                            )
+                            await self.database.add_message_link(
+                                c2, m2, thread_bridge_id, c1, m1,
+                                room_id=r2, linked_room_id=r1,
+                            )
+        finally:
+            ready_event.set()
+            self._in_flight_threads.pop(thread_key, None)
+            queued = self._pending_thread_messages.pop(thread_key, [])
+            for queued_event in queued:
+                await self._on_message_received(queued_event)
+
+    async def _on_thread_updated(self, event: ThreadUpdated):
+        key = (event.connection_id, event.thread_id)
+        now = time.monotonic()
+        pending_echoes = self._recent_thread_updates.get(key)
+        if pending_echoes:
+            fresh = [
+                entry for entry in pending_echoes
+                if now - entry[3] <= self._THREAD_UPDATE_ECHO_TTL
+            ]
+            matched_idx = None
+            for idx, (e_name, e_arch, e_lock, _ts) in enumerate(fresh):
+                if (
+                    e_name == event.name
+                    and e_arch == event.archived
+                    and e_lock == event.locked
+                ):
+                    matched_idx = idx
+                    break
+            if matched_idx is not None:
+                fresh.pop(matched_idx)
+                if fresh:
+                    self._recent_thread_updates[key] = fresh
+                else:
+                    self._recent_thread_updates.pop(key, None)
+                return
+            if fresh:
+                self._recent_thread_updates[key] = fresh
+            else:
+                self._recent_thread_updates.pop(key, None)
+
+        thread_bridge_id = await self.database.get_thread_bridge(
+            event.connection_id, event.thread_id
+        )
+        if not thread_bridge_id:
+            return
+
+        rooms = await self.database.get_bridge_rooms(thread_bridge_id)
+        for target_conn_id, target_thread_id in rooms:
+            if (target_conn_id, target_thread_id) == key:
+                continue
+            queue = self._from_queue(target_conn_id)
+            if not queue:
+                continue
+            target_key = (target_conn_id, target_thread_id)
+            entries = [
+                entry for entry in self._recent_thread_updates.get(target_key, [])
+                if now - entry[3] <= self._THREAD_UPDATE_ECHO_TTL
+            ]
+            entries.append((event.name, event.archived, event.locked, now))
+            self._recent_thread_updates[target_key] = entries
+            queue.put(UpdateThread(
+                thread_id=target_thread_id,
+                name=event.name,
+                archived=event.archived,
+                locked=event.locked,
+            ))
 
     async def _on_thread_deleted(self, event: ThreadDeleted):
         logger.info(
             f"[{event.connection_id}] Thread deleted: {event.thread_id}"
         )
+        thread_bridge_id = await self.database.get_thread_bridge(
+            event.connection_id, event.thread_id
+        )
+        if thread_bridge_id:
+            deleted = await self.database.leave_bridge(
+                thread_bridge_id, event.connection_id, event.thread_id
+            )
+            if not deleted:
+                remaining = await self.database.get_bridge_rooms(thread_bridge_id)
+                if len(remaining) <= 1:
+                    for rem_conn, rem_room in remaining:
+                        await self.database.leave_bridge(
+                            thread_bridge_id, rem_conn, rem_room
+                        )
+                    self._bridge_kinds.pop(thread_bridge_id, None)
+            else:
+                self._bridge_kinds.pop(thread_bridge_id, None)
         await self.database.remove_thread_links(
             event.connection_id, event.thread_id
         )
+
+    async def _send_single_message(
+        self,
+        queue: multiprocessing.Queue,
+        source_connection_id: str,
+        msg: MessagePayload,
+        target_conn_id: str,
+        target_room_id: str,
+        reply_to: str | None = None,
+    ) -> str | None:
+        self._send_counter += 1
+        request_id = self._send_counter
+        internal_id = uuid.uuid4().hex[:8]
+        loop = asyncio.get_event_loop()
+        future = loop.create_future()
+        self._pending_sends[request_id] = future
+
+        translated_content = await self._translate_channel_mentions(
+            msg.content,
+            source_connection_id,
+            target_conn_id,
+            getattr(msg, "channel_mentions", {}),
+        )
+        target_msg = (
+            dataclasses.replace(msg, content=translated_content)
+            if translated_content != msg.content
+            else msg
+        )
+
+        queue.put(SendMessage(
+            request_id=request_id,
+            internal_id=internal_id,
+            room_id=target_room_id,
+            message=target_msg,
+            reply_to=reply_to,
+        ))
+
+        try:
+            return await asyncio.wait_for(future, timeout=15)
+        except TimeoutError:
+            self._pending_sends.pop(request_id, None)
+            logger.warning(
+                f"[bridge] Queue {internal_id} "
+                f"{source_connection_id}:{msg.room_id} -> "
+                f"{target_conn_id}:{target_room_id} - Timeout"
+            )
+            return None
 
     async def _translate_channel_mentions(
         self,
@@ -444,95 +680,30 @@ class Bridge:
         if msg.attachments:
             await self._download_attachments(msg.attachments)
 
-        # Messages in a linked thread route through then thread links instead of the bridge rooms
-        thread_links = await self.database.get_thread_links(
-            event.connection_id, msg.room_id
-        )
-        if thread_links:
-            for link in thread_links:
-                if await self.database.has_been_traversed(
-                    event.connection_id, msg.id, link["bridge_id"]
-                ):
-                    continue
-
-                queue = self._from_queue(link["linked_connection_id"])
-                if not queue:
-                    logger.warning(
-                        f"[bridge] No from_queue for connection_id="
-                        f"{link['linked_connection_id']}"
-                    )
-                    continue
-
-                reply_to = None
-                if msg.reference:
-                    ref_links = await self.database.get_message_links(
-                        msg.reference.connection_id,
-                        msg.reference.message_id,
-                    )
-                    for ref_link in ref_links:
-                        if (
-                            ref_link["linked_connection_id"]
-                            == link["linked_connection_id"]
-                        ):
-                            reply_to = ref_link["linked_message_id"]
-                            break
-
-                self._send_counter += 1
-                request_id = self._send_counter
-                internal_id = uuid.uuid4().hex[:8]
-                loop = asyncio.get_event_loop()
-                future = loop.create_future()
-                self._pending_sends[request_id] = future
-
-                translated_content = await self._translate_channel_mentions(
-                    msg.content,
-                    event.connection_id,
-                    link["linked_connection_id"],
-                    getattr(msg, "channel_mentions", {}),
+        thread_key = (event.connection_id, msg.room_id)
+        in_flight = self._in_flight_threads.get(thread_key)
+        if in_flight is not None:
+            try:
+                await asyncio.wait_for(
+                    in_flight.wait(), timeout=self._in_flight_wait_timeout
                 )
-                target_msg = (
-                    dataclasses.replace(msg, content=translated_content)
-                    if translated_content != msg.content
-                    else msg
-                )
-
-                queue.put(SendMessage(
-                    request_id=request_id,
-                    internal_id=internal_id,
-                    room_id=link["linked_thread_id"],
-                    message=target_msg,
-                    reply_to=reply_to,
-                ))
-
-                try:
-                    sent_message_id = await asyncio.wait_for(
-                        future, timeout=15
+            except TimeoutError:
+                if thread_key in self._in_flight_threads:
+                    pending_list = self._pending_thread_messages.setdefault(
+                        thread_key, []
                     )
-                except TimeoutError:
-                    self._pending_sends.pop(request_id, None)
-                    logger.warning(
-                        f"[bridge] Queue {internal_id} thread link "
-                        f"{event.connection_id}:{msg.room_id} -> "
-                        f"{link['linked_connection_id']}:"
-                        f"{link['linked_thread_id']} - Timeout"
-                    )
-                    sent_message_id = None
-
-                if sent_message_id:
-                    logger.info(
-                        f"[bridge] Queue {internal_id} thread link "
-                        f"{event.connection_id}:{msg.room_id} -> "
-                        f"{link['linked_connection_id']}:"
-                        f"{link['linked_thread_id']}"
-                    )
-                    await self.database.record_bridged_message(
-                        event.connection_id,
-                        msg.id,
-                        link["bridge_id"],
-                        link["linked_connection_id"],
-                        sent_message_id,
-                    )
-            return
+                    if len(pending_list) < self._MAX_PENDING_THREAD_MESSAGES:
+                        logger.warning(
+                            f"[bridge] Thread {event.connection_id}:{msg.room_id} "
+                            "still creating; queuing message for replay"
+                        )
+                        pending_list.append(event)
+                    else:
+                        logger.warning(
+                            f"[bridge] Pending message buffer full for "
+                            f"{event.connection_id}:{msg.room_id}; dropping {msg.id}"
+                        )
+                    return
 
         matching_bridges = await self.database.get_matching_bridges(
             event.connection_id, msg.room_id
@@ -545,6 +716,7 @@ class Bridge:
                 continue
 
             rooms = await self.database.get_bridge_rooms(bridge_id)
+            sent_peers: list[tuple[str, str, str]] = []
 
             for target_conn_id, target_room_id in rooms:
                 if (target_conn_id, target_room_id) == (
@@ -616,6 +788,7 @@ class Bridge:
                 if not sent_message_id:
                     self._fuzzy_matches.append({
                         "source_connection_id": event.connection_id,
+                        "source_room_id": msg.room_id,
                         "source_message_id": msg.id,
                         "bridge_id": bridge_id,
                         "target_connection_id": target_conn_id,
@@ -666,7 +839,24 @@ class Bridge:
                     bridge_id,
                     target_conn_id,
                     sent_message_id,
+                    source_room_id=msg.room_id,
+                    target_room_id=target_room_id,
                 )
+                sent_peers.append((target_conn_id, target_room_id, sent_message_id))
+
+            # Link sibling copies pairwise so 3+ way replies/reactions/edits/deletes work from any side
+            for i in range(len(sent_peers)):
+                c1, r1, m1 = sent_peers[i]
+                for j in range(i + 1, len(sent_peers)):
+                    c2, r2, m2 = sent_peers[j]
+                    await self.database.add_message_link(
+                        c1, m1, bridge_id, c2, m2,
+                        room_id=r1, linked_room_id=r2,
+                    )
+                    await self.database.add_message_link(
+                        c2, m2, bridge_id, c1, m1,
+                        room_id=r2, linked_room_id=r1,
+                    )
 
     async def _on_message_deleted(self, event: MessageDeleted):
         msg_key = f"{event.connection_id}:{event.message_id}"
@@ -702,8 +892,13 @@ class Bridge:
                     f"{link['linked_connection_id']}"
                 )
                 continue
-            room_ids = await self.database.get_room_ids(
-                link["bridge_id"], link["linked_connection_id"]
+            linked_room_id = link.get("linked_room_id") or ""
+            room_ids = (
+                [linked_room_id]
+                if linked_room_id
+                else await self.database.get_room_ids(
+                    link["bridge_id"], link["linked_connection_id"]
+                )
             )
             for target_room_id in room_ids:
                 logger.info(
@@ -730,8 +925,13 @@ class Bridge:
             queue = self._from_queue(link["linked_connection_id"])
             if not queue:
                 continue
-            room_ids = await self.database.get_room_ids(
-                link["bridge_id"], link["linked_connection_id"]
+            linked_room_id = link.get("linked_room_id") or ""
+            room_ids = (
+                [linked_room_id]
+                if linked_room_id
+                else await self.database.get_room_ids(
+                    link["bridge_id"], link["linked_connection_id"]
+                )
             )
             for target_room_id in room_ids:
                 logger.info(
@@ -750,6 +950,62 @@ class Bridge:
                     message_id=link["linked_message_id"],
                     content=translated_content,
                 ))
+
+    async def _on_reaction_added(self, event: ReactionAdded):
+        links = await self.database.get_message_links(
+            event.connection_id, event.message_id
+        )
+        if not links:
+            return
+
+        emoji_key = event.emoji.key
+        for link in links:
+            target_conn = link["linked_connection_id"]
+            queue = self._from_queue(target_conn)
+            if not queue:
+                continue
+            linked_room_id = link.get("linked_room_id") or ""
+            room_ids = (
+                [linked_room_id]
+                if linked_room_id
+                else await self.database.get_room_ids(
+                    link["bridge_id"], target_conn
+                )
+            )
+            for target_room_id in room_ids:
+                should_add = await self.database.add_bridged_reaction(
+                    link["bridge_id"],
+                    event.connection_id,
+                    event.message_id,
+                    event.user_id,
+                    emoji_key,
+                    target_conn,
+                    target_room_id,
+                    link["linked_message_id"],
+                )
+                if should_add:
+                    queue.put(AddReaction(
+                        room_id=target_room_id,
+                        message_id=link["linked_message_id"],
+                        emoji=event.emoji,
+                    ))
+
+    async def _on_reaction_removed(self, event: ReactionRemoved):
+        to_remove = await self.database.remove_bridged_reaction(
+            event.connection_id,
+            event.message_id,
+            event.user_id,
+            event.emoji.key,
+        )
+        for target_conn, target_room_id, target_msg_id in to_remove:
+            queue = self._from_queue(target_conn)
+            if not queue:
+                continue
+            queue.put(RemoveReaction(
+                room_id=target_room_id,
+                message_id=target_msg_id,
+                emoji=event.emoji,
+            ))
 
     async def _on_typing_received(self, event: TypingReceived):
         matching_bridges = await self.database.get_matching_bridges(
@@ -1023,7 +1279,12 @@ class Bridge:
                 by_name[key] = by_name.get(key, 0) + 1
             mapping: dict[str, str] = {}
             for ch in channels:
-                prefix = "VC " if ch.kind == "voice" else ""
+                if ch.kind == "voice":
+                    prefix = "VC "
+                elif ch.kind == "forum":
+                    prefix = "Forum "
+                else:
+                    prefix = ""
                 label = f"{prefix}`#{ch.name}`"
                 if by_name[(ch.name.casefold(), ch.kind)] > 1:
                     label += f" (`…{ch.id[-4:]}`)"
@@ -1064,7 +1325,9 @@ class Bridge:
             return [
                 c
                 for c in all_channels.get(cid, [])
-                if not guild or not c.guild or c.guild == guild
+                if not c.is_thread
+                and c.kind != "category"
+                and (not guild or not c.guild or c.guild == guild)
             ]
 
         proposed: list[tuple[str, str, str, str, str]] = []

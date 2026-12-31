@@ -1,12 +1,10 @@
-import asyncio
-import io
 import logging
 import re
 from multiprocessing import Queue
 from typing import Any
 
-import aiohttp
 import discord
+from discord.utils import MISSING
 
 from swald.ipc import (
     AttachmentPayload,
@@ -17,8 +15,6 @@ from swald.ipc import (
     MessagePayload,
     MessageReceived,
     MessageReferencePayload,
-    ThreadCreated,
-    ThreadDeleted,
     TypingReceived,
     UserPayload,
     WebhookMessageReceived,
@@ -34,6 +30,11 @@ from swald.protocols.discord_voice import (
     DiscordVoiceConnection,
     ensure_opus_loaded,
 )
+from swald.protocols.helpers import (
+    PycordThreadAndReactionMixin,
+    build_discord_files,
+    prepare_attachment_bytes,
+)
 from swald.protocols.voice import VoiceAdapter
 from swald.recent import RecentIds
 
@@ -45,7 +46,7 @@ intents.message_content = True
 intents.members = True
 
 
-class DiscordProtocol(CommandHandler, VoiceAdapter):
+class DiscordProtocol(PycordThreadAndReactionMixin, CommandHandler, VoiceAdapter):
     PLATFORM_MAX_ATTACHMENT = 500 * 1024 * 1024
     supports_voice = True
 
@@ -72,7 +73,10 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
         self.bot.event(self.on_raw_message_edit)
         self.bot.event(self.on_typing)
         self.bot.event(self.on_thread_create)
+        self.bot.event(self.on_thread_update)
         self.bot.event(self.on_thread_delete)
+        self.bot.event(self.on_raw_reaction_add)
+        self.bot.event(self.on_raw_reaction_remove)
         self.bot.event(self.on_raw_voice_state_update)
 
     async def on_ready(self):
@@ -92,22 +96,48 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
     async def list_channels(self) -> list[ChannelInfo]:
         channels = []
         for guild in self.bot.guilds:
+            raw_gid = getattr(guild, "id", None)
+            guild_id = str(raw_gid) if raw_gid is not None else None
             for channel in guild.text_channels:
+                cat = getattr(channel, "category", None)
                 channels.append(ChannelInfo(
                     id=str(channel.id),
                     name=channel.name,
-                    category=channel.category.name if channel.category else None,
+                    category=cat.name if cat else None,
                     guild=guild.name,
+                    kind="text",
+                    guild_id=guild_id,
+                    category_id=str(cat.id) if getattr(cat, "id", None) else None,
+                    topic=getattr(channel, "topic", None),
+                    position=getattr(channel, "position", None),
+                    nsfw=bool(getattr(channel, "nsfw", False)),
                 ))
             for channel in guild.voice_channels:
+                cat = getattr(channel, "category", None)
                 channels.append(ChannelInfo(
                     id=str(channel.id),
                     name=channel.name,
-                    category=channel.category.name if channel.category else None,
+                    category=cat.name if cat else None,
                     guild=guild.name,
                     kind="voice",
+                    guild_id=guild_id,
+                    category_id=str(cat.id) if getattr(cat, "id", None) else None,
+                    position=getattr(channel, "position", None),
                 ))
-            # TODO: Figure it out
+            for channel in getattr(guild, "forum_channels", []) or []:
+                cat = getattr(channel, "category", None)
+                channels.append(ChannelInfo(
+                    id=str(channel.id),
+                    name=channel.name,
+                    category=cat.name if cat else None,
+                    guild=guild.name,
+                    kind="forum",
+                    guild_id=guild_id,
+                    category_id=str(cat.id) if getattr(cat, "id", None) else None,
+                    topic=getattr(channel, "topic", None),
+                    position=getattr(channel, "position", None),
+                    nsfw=bool(getattr(channel, "nsfw", False)),
+                ))
             try:
                 threads = await guild.active_threads()
             except discord.HTTPException:
@@ -119,23 +149,46 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
                     name=thread.name,
                     category=parent.name if parent else None,
                     guild=guild.name,
+                    kind="text",
+                    guild_id=guild_id,
+                    parent_id=str(parent.id) if getattr(parent, "id", None) else None,
+                    is_thread=True,
                 ))
         return channels
+
+    @staticmethod
+    def _channel_kind_for(channel) -> ChannelKind:
+        if isinstance(channel, discord.ForumChannel):
+            return "forum"
+        if isinstance(channel, discord.VoiceChannel):
+            return "voice"
+        if isinstance(channel, discord.CategoryChannel):
+            return "category"
+        return "text"
 
     def _channel_kind(self, room_id: str) -> ChannelKind:
         try:
             channel = self.bot.get_channel(int(room_id))
         except ValueError:
             return "text"
-        if isinstance(channel, discord.VoiceChannel):
-            return "voice"
-        return "text"
+        return self._channel_kind_for(channel)
 
     def _channel_exists(self, room_id: str) -> bool:
         try:
             return self.bot.get_channel(int(room_id)) is not None
         except ValueError:
             return False
+
+    async def _resolve_uncached_room(
+        self, room_id: str
+    ) -> tuple[str, ChannelKind] | None:
+        try:
+            channel = await self._resolve_channel(room_id)
+        except ValueError:
+            return None
+        if channel is None:
+            return None
+        return room_id, self._channel_kind_for(channel)
 
     def _author_voice_channel_id(self, message) -> str | None:
         voice = getattr(message.author, "voice", None)
@@ -403,114 +456,52 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
             message_id=str(message.id),
             content=parsed_content,
             channel_mentions=channel_mentions,
+            room_id=str(payload.channel_id),
         ))
 
     async def edit_message(self, room_id, message_id, content):
-        return
+        channel = await self._resolve_channel(room_id)
+        if not channel:
+            return
+        thread = channel if isinstance(channel, discord.Thread) else None
+        if thread is not None:
+            channel = thread.parent
+        if channel is None:
+            return
+        try:
+            webhook = await self._get_webhook(channel)
+        except discord.HTTPException as e:
+            if getattr(e, "code", None) == 50013 or getattr(e, "status", None) == 403:
+                await self._warn_perm(
+                    channel,
+                    "Manage Webhooks",
+                    "edit relayed messages from other platforms",
+                    e,
+                )
+                return
+            raise
+        content, resolved_user_ids = resolve_discord_target_mentions(content, channel)
+        allowed_mentions = discord.AllowedMentions(
+            everyone=False,
+            roles=False,
+            users=[discord.Object(id=int(uid)) for uid in resolved_user_ids if uid.isdigit()],
+        )
+        try:
+            await webhook.edit_message(
+                int(message_id),
+                content=content,
+                thread=thread if thread is not None else MISSING,
+                allowed_mentions=allowed_mentions,
+            )
+        except (discord.NotFound, discord.HTTPException) as e:
+            logger.debug(f"[{self.connection_id}] Could not edit message {message_id}: {e}")
 
     async def on_raw_message_delete(self, payload):
         self.to_bridge.put(MessageDeleted(
             connection_id=self.connection_id,
             message_id=str(payload.message_id),
+            room_id=str(getattr(payload, "channel_id", "")),
         ))
-
-    async def on_thread_create(self, thread: discord.Thread):
-        import datetime
-
-        parent = thread.parent
-        if not isinstance(parent, discord.ForumChannel):
-            return
-        if datetime.datetime.now(
-            datetime.timezone.utc
-        ) - thread.created_at > datetime.timedelta(seconds=15):
-            return
-        logger.info(
-            f"[{self.connection_id}] Forum post created: "
-            f"{thread.name} ({thread.id})"
-        )
-        await asyncio.sleep(1)
-        first_message = None
-        try:
-            history = [m async for m in thread.history(limit=1)]
-        except discord.HTTPException:
-            logger.warning(
-                f"[{self.connection_id}] Could not fetch first message "
-                f"of new forum post {thread.id}"
-            )
-            history = []
-        if history:
-            msg = history[0]
-            first_message = MessagePayload(
-                id=str(msg.id),
-                user=UserPayload(
-                    id=str(msg.author.id),
-                    name=msg.author.name,
-                    avatar_url=str(msg.author.display_avatar.url),
-                ),
-                reference=None,
-                content=self.message_parsing(msg.content),
-                attachments=[
-                    AttachmentPayload(
-                        id=str(a.id),
-                        filename=a.filename,
-                        url=a.url,
-                        size=a.size,
-                    )
-                    for a in msg.attachments
-                ],
-                room_id=str(thread.id),
-                connection_id=self.connection_id,
-            )
-        self.to_bridge.put(ThreadCreated(
-            connection_id=self.connection_id,
-            thread_id=str(thread.id),
-            name=thread.name or "forum post",
-            parent_room_id=str(thread.parent_id),
-            newly_created=True,
-            first_message=first_message,
-        ))
-
-    async def on_thread_delete(self, thread):
-        self.to_bridge.put(ThreadDeleted(
-            connection_id=self.connection_id,
-            thread_id=str(thread.id),
-        ))
-
-    async def create_thread(self, room_id: str, name: str, message) -> tuple[str, str | None] | None:
-        """Create a forum post (or a thread) in a room.
-
-        Returns (thread_id, first_message_id); first_message_id is set when
-        the first message was embedded into the post.
-        """
-        channel = await self._resolve_channel(room_id)
-        if channel is None:
-            raise ValueError(f"Channel {room_id} not found")
-
-        content_parts = []
-        if message is not None:
-            if message.content:
-                content_parts.append(message.content)
-            for a in message.attachments:
-                content_parts.append(f"{a.filename}: {a.url}")
-        content = "\n".join(content_parts)
-
-        if isinstance(channel, discord.ForumChannel):
-            thread = await channel.create_thread(
-                name[:100] or "forum post", content or name or "forum post"
-            )
-            first_message_id = thread.last_message_id
-            return str(thread.id), (
-                str(first_message_id) if first_message_id else None
-            )
-
-        if isinstance(channel, discord.TextChannel):
-            thread = await channel.create_thread(
-                name=name[:100] or "thread",
-                type=discord.ChannelType.public_thread,
-            )
-            return str(thread.id), None
-
-        return None
 
     async def delete_message(self, room_id: str, message_id: str):
         channel = await self._resolve_channel(room_id)
@@ -676,31 +667,10 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
                 return None
             raise
 
-        files = []
-        extra_content_parts = []
-        async with aiohttp.ClientSession() as session:
-            for attachment in message.attachments:
-                if attachment.size > self.max_attachment_bridge:
-                    extra_content_parts.append(
-                        f"{attachment.url} (File too big for {self.connection_id})"
-                    )
-                    continue
-                if attachment.data is not None:
-                    data = attachment.data
-                else:
-                    logger.info(
-                        f"Downloading {attachment.filename} from "
-                        f"{message.room_id} on {message.connection_id}"
-                    )
-                    async with session.get(attachment.url) as resp:
-                        data = await resp.read()
-                logger.info(
-                    f"Uploading {attachment.filename} to "
-                    f"{room_id} on {self.connection_id}"
-                )
-                files.append(
-                    discord.File(io.BytesIO(data), filename=attachment.filename)
-                )
+        file_blobs, extra_content_parts = await prepare_attachment_bytes(
+            room_id, self.connection_id, self.max_attachment_bridge, message
+        )
+        files = build_discord_files(file_blobs)
 
         content = message.content or None
         if extra_content_parts:
@@ -712,16 +682,18 @@ class DiscordProtocol(CommandHandler, VoiceAdapter):
         view = None
         if reply_to:
             reply_author_name = None
+            ref = None
+            fetch_target = thread or channel
             try:
-                ref = await channel.fetch_message(int(reply_to))
+                ref = await fetch_target.fetch_message(int(reply_to))
                 reply_author_name = getattr(ref.author, "name", None)
                 label = f"{ref.author.name} > {ref.content}"
-            except (discord.NotFound, discord.HTTPException):
+            except (discord.NotFound, discord.HTTPException, AttributeError):
                 logger.warning(
                     f"Could not fetch replied message {reply_to} in {room_id}"
                 )
                 label = "Reply"
-            if reply_author_name and getattr(ref, "webhook_id", None) is None:
+            if ref is not None and reply_author_name and getattr(ref, "webhook_id", None) is None:
                 reply_uid = resolve_discord_member_id(reply_author_name, channel)
                 if reply_uid:
                     spoiler_ping = f"||<@{reply_uid}>||"
